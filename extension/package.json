@@ -1,0 +1,90 @@
+{
+  "name": "quantapool-orchestrator",
+  "displayName": "QuantaPool — Multi-Account AI Coding Orchestrator",
+  "description": "Route AI coding subtasks across multiple Google AI, OpenRouter, Groq, OpenAI, Manus, Devin, and MCP accounts with zero-downtime 429 failover and 5-hour burn-rate telemetry.",
+  "version": "1.0.0",
+  "publisher": "quantapool",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "AI",
+    "Machine Learning",
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:quantapool.sidebarView",
+    "onCommand:quantapool.openCommandCenter",
+    "onCommand:quantapool.addGoogleAccount",
+    "onCommand:quantapool.rotateActiveAccount",
+    "onUri"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "quantapool-sidebar",
+          "title": "QuantaPool",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "quantapool-sidebar": [
+        {
+          "type": "webview",
+          "id": "quantapool.sidebarView",
+          "name": "Agent & Quota"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "quantapool.openCommandCenter",
+        "title": "QuantaPool: Open Command Center"
+      },
+      {
+        "command": "quantapool.addGoogleAccount",
+        "title": "QuantaPool: Link Google OAuth Account"
+      },
+      {
+        "command": "quantapool.rotateActiveAccount",
+        "title": "QuantaPool: Rotate Active Account"
+      }
+    ],
+    "configuration": {
+      "title": "QuantaPool",
+      "properties": {
+        "quantapool.safetySwitchThresholdPct": {
+          "type": "number",
+          "default": 90,
+          "minimum": 50,
+          "maximum": 99,
+          "description": "Auto-switch accounts once rolling 5-hour quota reaches this percentage."
+        },
+        "quantapool.parallelExecution": {
+          "type": "boolean",
+          "default": true,
+          "description": "Execute independent coder and test subtasks concurrently across different accounts."
+        },
+        "quantapool.cooldownSecondsOn429": {
+          "type": "number",
+          "default": 300,
+          "minimum": 30,
+          "description": "Seconds to cool down an account after an HTTP 429 rate limit response."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "QuantaPool — Multi-Account AI Coding Orchestrator",
+  "description": "Antigravity IDE (VS Code-compatible) extension and dashboard for multi-account AI routing, zero-downtime 429 failover, 5-hour rolling quota tracking, and burn-rate analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
