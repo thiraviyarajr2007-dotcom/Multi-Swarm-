@@ -1,23 +1,156 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { DragEvent, FormEvent, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
   ChevronRight,
   Compass,
+  FolderUp,
   Layers,
+  Paperclip,
   Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   Server,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Trophy,
+  X,
   Zap,
 } from 'lucide-react';
 import { BuildSession } from '../../store/superAgentStore';
 import { SWARM_PRESET_LABELS, SwarmExecutionPreset } from '../../engine/roleDispatcher';
 import { WORKER_ROLE_LABELS } from '../../engine/superPlanner';
+import {
+  AttachedProjectFile,
+  MAX_ATTACHED_FILES,
+  mergeBuildOutputs,
+  shouldSkipDirectoryName,
+  shouldSkipProjectFile,
+} from '../../engine/outputMerger';
+import type { ProjectSymbolMap } from '../../engine/swarmBlackboard';
+import { UnifiedResultCard } from './UnifiedResultCard';
+
+interface FileSystemEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  fullPath: string;
+  file?: (cb: (f: File) => void, err?: () => void) => void;
+  createReader?: () => { readEntries: (cb: (entries: FileSystemEntryLike[]) => void, err?: () => void) => void };
+}
+
+interface ReadIntakeResult {
+  files: Array<{ path: string; content: string }>;
+  skippedCount: number;
+}
+
+async function readDroppedEntries(items: DataTransferItemList): Promise<ReadIntakeResult> {
+  const results: Array<{ path: string; content: string }> = [];
+  let skippedCount = 0;
+
+  // Capture entries synchronously before any await (browser clears DataTransferItemList after tick)
+  const capturedEntries: FileSystemEntryLike[] = [];
+  const fallbackFiles: File[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const webkitEntry = (item as DataTransferItem & { webkitGetAsEntry?: () => FileSystemEntryLike | null }).webkitGetAsEntry?.();
+    if (webkitEntry) {
+      capturedEntries.push(webkitEntry);
+    } else if (item.kind === 'file') {
+      const f = item.getAsFile();
+      if (f) fallbackFiles.push(f);
+    }
+  }
+
+  const readFileObject = async (file: File, relPath: string) => {
+    const cleanRel = relPath.replace(/^\/+/, '') || file.name;
+    if (results.length >= MAX_ATTACHED_FILES || shouldSkipProjectFile(cleanRel, file.size)) {
+      skippedCount += 1;
+      return;
+    }
+    try {
+      const content = await file.text();
+      results.push({ path: cleanRel, content });
+    } catch {
+      skippedCount += 1;
+    }
+  };
+
+  const walkEntry = async (entry: FileSystemEntryLike): Promise<void> => {
+    if (results.length >= MAX_ATTACHED_FILES) return;
+    if (entry.isFile && entry.file) {
+      await new Promise<void>((resolve) => {
+        entry.file!(
+          async (file) => {
+            await readFileObject(file, entry.fullPath);
+            resolve();
+          },
+          () => {
+            skippedCount += 1;
+            resolve();
+          }
+        );
+      });
+    } else if (entry.isDirectory && entry.createReader) {
+      if (shouldSkipDirectoryName(entry.name)) {
+        skippedCount += 1;
+        return;
+      }
+      const reader = entry.createReader();
+      await new Promise<void>((resolve) => {
+        const readNext = () => {
+          reader.readEntries(
+            async (batch) => {
+              if (!batch || batch.length === 0) {
+                resolve();
+                return;
+              }
+              for (const child of batch) {
+                if (results.length >= MAX_ATTACHED_FILES) break;
+                await walkEntry(child);
+              }
+              if (results.length < MAX_ATTACHED_FILES) readNext();
+              else resolve();
+            },
+            () => resolve()
+          );
+        };
+        readNext();
+      });
+    }
+  };
+
+  for (const entry of capturedEntries) {
+    await walkEntry(entry);
+  }
+  for (const file of fallbackFiles) {
+    await readFileObject(file, file.name);
+  }
+  return { files: results, skippedCount };
+}
+
+async function readFileList(fileList: FileList): Promise<ReadIntakeResult> {
+  const out: Array<{ path: string; content: string }> = [];
+  let skippedCount = 0;
+  for (let i = 0; i < fileList.length; i++) {
+    const file = fileList[i];
+    const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    if (out.length >= MAX_ATTACHED_FILES || shouldSkipProjectFile(rel, file.size)) {
+      skippedCount += 1;
+      continue;
+    }
+    try {
+      const content = await file.text();
+      out.push({ path: rel, content });
+    } catch {
+      skippedCount += 1;
+    }
+  }
+  return { files: out, skippedCount };
+}
 
 interface BuildViewProps {
   accountCount: number;
@@ -29,8 +162,19 @@ interface BuildViewProps {
   isScouting: boolean;
   swarmPreset: SwarmExecutionPreset;
   multiAiBestAnswer: boolean;
+  attachedFiles: AttachedProjectFile[];
+  attachedSymbolMap: ProjectSymbolMap | null;
+  attachedSecretsHidden: number;
+  attachedSkippedCount: number;
+  retryingLaneId: string | null;
+  onAttachFiles: (files: Array<{ path: string; content: string }>, preSkippedCount?: number) => void;
+  onRemoveAttachedFile: (path: string) => void;
+  onClearAttachedFiles: () => void;
   onSelectSession: (id: string) => void;
   onStartBuild: (prompt: string) => void;
+  onStartFollowUp: (sessionId: string, instruction: string) => void;
+  onStopBuild: () => void;
+  onRetryLane: (sessionId: string, laneId: string) => void;
   onConnectBuiltInGemini: () => void;
   onOpenAddAccount: () => void;
   onToggleAutoScout: (on: boolean) => void;
@@ -52,8 +196,19 @@ export function BuildView({
   isScouting,
   swarmPreset,
   multiAiBestAnswer,
+  attachedFiles,
+  attachedSymbolMap,
+  attachedSecretsHidden,
+  attachedSkippedCount,
+  retryingLaneId,
+  onAttachFiles,
+  onRemoveAttachedFile,
+  onClearAttachedFiles,
   onSelectSession,
   onStartBuild,
+  onStartFollowUp,
+  onStopBuild,
+  onRetryLane,
   onConnectBuiltInGemini,
   onOpenAddAccount,
   onToggleAutoScout,
@@ -63,13 +218,26 @@ export function BuildView({
   onClearHistory,
 }: BuildViewProps) {
   const [prompt, setPrompt] = useState('');
+  const [followUp, setFollowUp] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [expandedLanes, setExpandedLanes] = useState<Record<string, boolean>>({});
   const [showSharedTypes, setShowSharedTypes] = useState(false);
+  const [showAttachedList, setShowAttachedList] = useState(false);
+  const [showRepoMap, setShowRepoMap] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isReadingFiles, setIsReadingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const session = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null,
     [sessions, activeSessionId]
+  );
+
+  const mergedOutputs = useMemo(
+    () => (session ? mergeBuildOutputs(session.lanes) : []),
+    [session]
   );
 
   const toggleLane = (id: string) => {
@@ -88,6 +256,56 @@ export function BuildView({
     }
     setError(null);
     onStartBuild(prompt.trim());
+  };
+
+  const handleFollowUpSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!session || followUp.trim().length < 3) return;
+    onStartFollowUp(session.id, followUp.trim());
+    setFollowUp('');
+  };
+
+  const hasFileDrag = (e: DragEvent<HTMLFormElement>) =>
+    Array.from(e.dataTransfer.types ?? []).includes('Files');
+
+  const handleDragEnter = (e: DragEvent<HTMLFormElement>) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLFormElement>) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isDragging) setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLFormElement>) => {
+    if (!hasFileDrag(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0 || !e.currentTarget.contains(e.relatedTarget as Node)) {
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = async (e: DragEvent<HTMLFormElement>) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    setIsReadingFiles(true);
+    try {
+      const intake =
+        e.dataTransfer.items && e.dataTransfer.items.length > 0
+          ? await readDroppedEntries(e.dataTransfer.items)
+          : await readFileList(e.dataTransfer.files);
+      onAttachFiles(intake.files, intake.skippedCount);
+    } finally {
+      setIsReadingFiles(false);
+    }
   };
 
   const isRunning = session?.phase === 'planning' || session?.phase === 'building';
@@ -118,12 +336,71 @@ export function BuildView({
         )}
       </div>
 
-      {/* Prompt Bar with Mode Selector & Multi-AI Best Answer toggle */}
+      {/* Prompt Bar with Mode Selector, Layer 0 Drag-Drop & Multi-AI Best Answer toggle */}
       <form
         onSubmit={handleSubmit}
-        className="rounded-2xl border border-[#262626] bg-[#141414] p-4 space-y-3 focus-within:border-[#D97757]/50 transition-colors"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={(e) => void handleDrop(e)}
+        data-testid="prompt-dropzone"
+        className={`relative rounded-2xl border p-4 space-y-3 transition-colors ${
+          isDragging
+            ? 'border-[#D97757] bg-[#D97757]/10'
+            : 'border-[#262626] bg-[#141414] focus-within:border-[#D97757]/50'
+        }`}
         noValidate
       >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          data-testid="attach-files-input"
+          className="sr-only"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              setIsReadingFiles(true);
+              void readFileList(e.target.files)
+                .then((intake) => onAttachFiles(intake.files, intake.skippedCount))
+                .finally(() => setIsReadingFiles(false));
+            }
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          data-testid="attach-folder-input"
+          className="sr-only"
+          {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              setIsReadingFiles(true);
+              void readFileList(e.target.files)
+                .then((intake) => onAttachFiles(intake.files, intake.skippedCount))
+                .finally(() => setIsReadingFiles(false));
+            }
+            e.target.value = '';
+          }}
+        />
+
+        {(isDragging || isReadingFiles) && (
+          <div
+            data-testid="dropzone-overlay"
+            className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 rounded-2xl border-2 border-dashed border-[#D97757] bg-[#0A0A0A]/90 px-4 text-center"
+          >
+            <p className="text-sm font-medium text-[#F5F5F5]">
+              {isReadingFiles
+                ? 'Reading & mapping files locally…'
+                : 'Drop files or a folder into this box'}
+            </p>
+            <p className="text-[11px] text-[#A1A1AA]">
+              Layer 0 hides private keys and builds a fast project map on your device
+            </p>
+          </div>
+        )}
+
         <textarea
           rows={2}
           data-testid="prompt-input"
@@ -131,12 +408,94 @@ export function BuildView({
           onChange={(e) => setPrompt(e.target.value)}
           placeholder={
             accountCount === 0
-              ? 'Connect an account below to send your first real build request…'
-              : 'Describe what you want to build or improve…'
+              ? 'Connect an account below, or drop project files here to map them…'
+              : 'Describe what you want to build — or drag files/a folder right here…'
           }
           aria-label="Describe what to build"
           className="w-full resize-none bg-transparent text-sm text-[#F5F5F5] placeholder:text-[#71717A] focus:outline-none leading-relaxed"
         />
+
+        {attachedFiles.length > 0 && (
+          <div
+            data-testid="attached-files-strip"
+            className="rounded-xl border border-[#262626] bg-[#0F0F0F] px-3 py-2 space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setShowAttachedList((v) => !v)}
+                className="inline-flex flex-wrap items-center gap-1.5 text-[#D4D4D8] hover:text-[#F5F5F5] cursor-pointer text-left"
+              >
+                {showAttachedList ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                <span>
+                  {attachedFiles.length} file{attachedFiles.length === 1 ? '' : 's'} mapped locally
+                </span>
+                {attachedSecretsHidden > 0 && (
+                  <span className="text-[#10B981]">
+                    · {attachedSecretsHidden} private value{attachedSecretsHidden === 1 ? '' : 's'} hidden
+                  </span>
+                )}
+                {attachedSkippedCount > 0 && (
+                  <span className="text-[#71717A]">
+                    · {attachedSkippedCount} skipped
+                  </span>
+                )}
+              </button>
+              <div className="flex items-center gap-3 shrink-0">
+                {attachedSymbolMap && attachedSymbolMap.compressedSummary && (
+                  <button
+                    type="button"
+                    data-testid="toggle-repo-map-preview"
+                    onClick={() => setShowRepoMap((v) => !v)}
+                    className="text-[11px] text-[#D97757] hover:text-[#E28567] cursor-pointer"
+                  >
+                    {showRepoMap ? 'Hide Map' : 'Project Map'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onClearAttachedFiles}
+                  className="text-[11px] text-[#71717A] hover:text-[#F5F5F5] cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+            {showAttachedList && (
+              <div className="flex flex-wrap gap-1.5 pt-1.5 border-t border-[#262626]">
+                {attachedFiles.map((f) => (
+                  <span
+                    key={f.path}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#262626] bg-[#141414] px-2 py-0.5 text-[10px] font-mono text-[#D4D4D8]"
+                  >
+                    <span className="max-w-[180px] truncate">{f.path}</span>
+                    {f.secretsHidden > 0 && (
+                      <span className="text-[#10B981]" title={`${f.secretsHidden} private value(s) hidden`}>
+                        •
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachedFile(f.path)}
+                      aria-label={`Remove ${f.path}`}
+                      className="text-[#71717A] hover:text-[#F5F5F5] cursor-pointer"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {showRepoMap && attachedSymbolMap && attachedSymbolMap.compressedSummary && (
+              <pre
+                data-testid="repo-map-preview"
+                className="max-h-36 overflow-y-auto rounded-lg border border-[#262626] bg-[#0A0A0A] p-2.5 font-mono text-[10px] leading-relaxed text-[#A1A1AA] whitespace-pre-wrap break-words"
+              >
+                {attachedSymbolMap.compressedSummary}
+              </pre>
+            )}
+          </div>
+        )}
 
         {error && (
           <p role="alert" data-testid="prompt-error" className="text-xs text-amber-400">
@@ -206,7 +565,25 @@ export function BuildView({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#262626]/70">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="attach-files-btn"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#262626] bg-[#1C1C1C] px-2.5 py-1 text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-colors cursor-pointer"
+            >
+              <Paperclip className="h-3 w-3" aria-hidden="true" />
+              Attach Files
+            </button>
+            <button
+              type="button"
+              data-testid="attach-folder-btn"
+              onClick={() => folderInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#262626] bg-[#1C1C1C] px-2.5 py-1 text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] transition-colors cursor-pointer"
+            >
+              <FolderUp className="h-3 w-3" aria-hidden="true" />
+              Folder
+            </button>
             <button
               type="button"
               data-testid="toggle-web-research"
@@ -223,20 +600,31 @@ export function BuildView({
             </button>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-[#10B981]">
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
               {privacyShield ? 'Privacy Shield: On' : 'Shield Off'}
             </span>
-            <button
-              type="submit"
-              data-testid="prompt-submit"
-              disabled={Boolean(isRunning)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5F5F5] px-3.5 py-1.5 text-xs font-semibold text-[#0A0A0A] hover:bg-white disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <Send className="h-3 w-3" aria-hidden="true" />
-              {isRunning ? 'Building…' : 'Start Building'}
-            </button>
+            {isRunning ? (
+              <button
+                type="button"
+                data-testid="stop-build-btn"
+                onClick={onStopBuild}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3.5 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition-colors cursor-pointer"
+              >
+                <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                Stop
+              </button>
+            ) : (
+              <button
+                type="submit"
+                data-testid="prompt-submit"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5F5F5] px-3.5 py-1.5 text-xs font-semibold text-[#0A0A0A] hover:bg-white transition-colors cursor-pointer"
+              >
+                <Send className="h-3 w-3" aria-hidden="true" />
+                Start Building
+              </button>
+            )}
           </div>
         </div>
       </form>
@@ -314,7 +702,11 @@ export function BuildView({
       {session && (
         <div className="space-y-4 claude-slide-up">
           {/* Calm Live Progress Header Strip */}
-          <div className="rounded-2xl border border-[#262626] bg-[#141414] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-2xl border border-[#262626] bg-[#141414] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          >
             <div className="flex flex-wrap items-center gap-2.5 min-w-0">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
@@ -363,6 +755,47 @@ export function BuildView({
               </button>
             </div>
           </div>
+
+          {/* Live 7-Layer Progress Trail */}
+          {session.activeLayerTrail && session.activeLayerTrail.length > 0 && (
+            <div
+              data-testid="active-layer-trail"
+              aria-live="polite"
+              className="rounded-xl border border-[#262626] bg-[#0F0F0F] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 text-[#D4D4D8]">
+                {session.activeLayerTrail.map((step, i) => (
+                  <span key={`${step}-${i}`} className="inline-flex items-center gap-1.5">
+                    {i > 0 && <span className="text-[#52525B]" aria-hidden="true">→</span>}
+                    <span className={i === session.activeLayerTrail!.length - 1 ? 'text-[#D97757] font-medium' : 'text-[#A1A1AA]'}>
+                      {step}
+                    </span>
+                  </span>
+                ))}
+              </div>
+              <div className="flex items-center gap-3 text-[#9A9AA3] shrink-0">
+                {session.complexityProfile && (
+                  <span>
+                    {session.complexityProfile === 'quick-fix'
+                      ? 'Quick Fix'
+                      : session.complexityProfile === 'full-project'
+                        ? 'Full Project'
+                        : 'Feature Build'}
+                  </span>
+                )}
+                {(session.resolvedFileCollisions ?? 0) > 0 && (
+                  <span className="text-[#10B981]">
+                    {session.resolvedFileCollisions} file overlap{(session.resolvedFileCollisions ?? 0) === 1 ? '' : 's'} avoided
+                  </span>
+                )}
+                {(session.layerRepairs?.length ?? 0) > 0 && (
+                  <span className="text-[#F59E0B]">
+                    {session.layerRepairs!.length} auto-repair{session.layerRepairs!.length === 1 ? '' : 's'}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* 4-Wave Strip */}
           {session.waves.length > 0 && (
@@ -579,6 +1012,43 @@ export function BuildView({
             </section>
           )}
 
+          {/* Unified Merged Build Result Card (Copy, Download, Diff vs Attached Files) */}
+          {mergedOutputs.length > 0 && (
+            <UnifiedResultCard
+              prompt={session.prompt}
+              contract={session.contract}
+              files={mergedOutputs}
+              attachedFiles={attachedFiles}
+            />
+          )}
+
+          {/* Follow-Up / Refine Prompt Bar */}
+          {!isRunning && session.phase !== 'planning' && session.phase !== 'building' && (
+            <form
+              onSubmit={handleFollowUpSubmit}
+              className="rounded-2xl border border-[#262626] bg-[#141414] px-4 py-3 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 focus-within:border-[#D97757]/50 transition-colors"
+            >
+              <input
+                type="text"
+                data-testid="followup-input"
+                value={followUp}
+                onChange={(e) => setFollowUp(e.target.value)}
+                placeholder="Ask for a follow-up change using this shared plan and output…"
+                aria-label="Follow-up instruction"
+                className="flex-1 bg-transparent text-xs text-[#F5F5F5] placeholder:text-[#71717A] focus:outline-none"
+              />
+              <button
+                type="submit"
+                data-testid="followup-submit"
+                disabled={followUp.trim().length < 3 || accountCount === 0}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#D97757] px-3.5 py-1.5 text-xs font-semibold text-[#0A0A0A] hover:bg-[#E28567] disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+              >
+                <Send className="h-3 w-3" />
+                Refine Build
+              </button>
+            </form>
+          )}
+
           {/* Collapsible Worker Lane Cards (Wave Engine) */}
           {hasWaveData && session.lanes.length > 0 && (
             <section className="space-y-2.5">
@@ -682,11 +1152,23 @@ export function BuildView({
                       </button>
 
                       {isOpen && (lane.outputText || lane.errorMessage) && (
-                        <div className="border-t border-[#262626] bg-[#0A0A0A] px-4 py-3 max-h-48 overflow-y-auto">
+                        <div className="border-t border-[#262626] bg-[#0A0A0A] px-4 py-3 max-h-48 overflow-y-auto space-y-2.5">
                           {lane.errorMessage ? (
-                            <p className="text-[11px] text-amber-400 whitespace-pre-wrap break-words">
-                              {lane.errorMessage}
-                            </p>
+                            <>
+                              <p className="text-[11px] text-amber-400 whitespace-pre-wrap break-words">
+                                {lane.errorMessage}
+                              </p>
+                              <button
+                                type="button"
+                                data-testid={`retry-lane-btn-${lane.id}`}
+                                disabled={retryingLaneId === lane.id || isRunning}
+                                onClick={() => onRetryLane(session.id, lane.id)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#262626] bg-[#141414] px-2.5 py-1 text-[11px] font-medium text-[#F5F5F5] hover:border-[#D97757]/60 disabled:opacity-45 cursor-pointer"
+                              >
+                                <RefreshCw className={`h-3 w-3 ${retryingLaneId === lane.id ? 'animate-spin' : ''}`} />
+                                {retryingLaneId === lane.id ? 'Retrying…' : 'Retry Lane'}
+                              </button>
+                            </>
                           ) : (
                             <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[#D4D4D8]">
                               {lane.outputText}

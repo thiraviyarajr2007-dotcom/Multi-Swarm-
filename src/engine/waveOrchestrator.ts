@@ -17,6 +17,15 @@ import {
 import { DEFAULT_PRE_SWITCH_PCT, rankAccountsForLane } from './predictiveScheduler';
 import { RoleOverrides, SwarmExecutionPreset, dispatchSwarmRoles } from './roleDispatcher';
 import { SpeculativeRaceResult, runSpeculativeRace } from './speculativeRacer';
+import { ExecutionComplexityProfile, LayerId, LayerOverrides } from '../config/swarmLayers';
+import {
+  LayerRepairEvent,
+  classifyPromptComplexity,
+  computeLayerAssignments,
+  formatActiveLayerStatus,
+  partitionFileOwnership,
+  planLayerSelfRepair,
+} from './layerDirector';
 
 export type WaveNumber = 0 | 1 | 2 | 3;
 
@@ -61,6 +70,11 @@ export interface FourWaveExecutionResult {
   findings: AuditFinding[];
   rotations: Array<{ id: string; fromName: string; toName: string; reason: string; timestamp: number }>;
   healedCount: number;
+  complexityProfile: ExecutionComplexityProfile;
+  activeLayers: LayerId[];
+  activeLayerTrail: string[];
+  layerRepairs: LayerRepairEvent[];
+  resolvedFileCollisions: number;
 }
 
 export interface WaveProgressEvent {
@@ -72,6 +86,11 @@ export interface WaveProgressEvent {
   rotations: FourWaveExecutionResult['rotations'];
   totalWallMsSoFar: number;
   summedWorkerMsSoFar: number;
+  complexityProfile: ExecutionComplexityProfile;
+  activeLayerId: LayerId;
+  activeLayerTrail: string[];
+  layerRepairs: LayerRepairEvent[];
+  resolvedFileCollisions: number;
 }
 
 const CONTRACT_SCHEMA = {
@@ -218,6 +237,7 @@ export async function executeFourWaveSwarm(params: {
   multiAiBestAnswer: boolean;
   preSwitchPct?: number;
   roleOverrides?: RoleOverrides;
+  layerOverrides?: LayerOverrides;
   symbolMap?: ProjectSymbolMap | null;
   scoutRunner?: () => Promise<string | null>;
   invoker?: typeof invokeRealAccount;
@@ -236,8 +256,19 @@ export async function executeFourWaveSwarm(params: {
   const invoke = params.invoker ?? invokeRealAccount;
   const blackboard = new SwarmBlackboard(params.sessionId, params.prompt, params.skillContext);
   const enabledCount = params.accounts.filter((a) => a.enabled).length;
+
+  // Dynamic 7-Layer classification & optimal graph selection
+  const layerPlan = classifyPromptComplexity(
+    params.prompt,
+    params.preset,
+    params.multiAiBestAnswer,
+    enabledCount
+  );
+  const activeLayerSet = new Set<LayerId>(layerPlan.activeLayers);
   const maxBuilderLanes =
-    params.preset === 'max-speed' ? 6 : Math.min(15, Math.max(4, enabledCount));
+    params.preset === 'max-speed'
+      ? Math.min(6, Math.max(1, layerPlan.desiredBuilderLanes))
+      : Math.min(15, Math.max(layerPlan.desiredBuilderLanes, enabledCount > 4 ? enabledCount : layerPlan.desiredBuilderLanes));
 
   const waves: WaveSummaryTelemetry[] = [
     { wave: 0, label: 'Prep & Web Research', status: 'waiting', elapsedMs: null, detail: 'Waiting' },
@@ -247,11 +278,23 @@ export async function executeFourWaveSwarm(params: {
   ];
   const lanes: WaveLaneTelemetry[] = [];
   const rotations: FourWaveExecutionResult['rotations'] = [];
+  const layerRepairs: LayerRepairEvent[] = [];
+  const activeLayerTrail: string[] = [];
+  let activeLayerId: LayerId = 0;
+  let resolvedFileCollisions = 0;
   let raceResult: SpeculativeRaceResult | null = null;
   let findings: AuditFinding[] = [];
   let totalTokens = 0;
   let summedWorkerMs = 0;
   let healedCount = 0;
+
+  const markLayerActive = (layerId: LayerId, opts?: { builderLanes?: number; distinctProvider?: boolean }) => {
+    activeLayerId = layerId;
+    const label = formatActiveLayerStatus(layerId, opts);
+    if (!activeLayerTrail.includes(label)) {
+      activeLayerTrail.push(label);
+    }
+  };
 
   const emit = () => {
     params.onProgress?.({
@@ -263,6 +306,11 @@ export async function executeFourWaveSwarm(params: {
       rotations: [...rotations],
       totalWallMsSoFar: Math.round(performance.now() - tAllStart),
       summedWorkerMsSoFar: Math.round(summedWorkerMs),
+      complexityProfile: layerPlan.profile,
+      activeLayerId,
+      activeLayerTrail: [...activeLayerTrail],
+      layerRepairs: [...layerRepairs],
+      resolvedFileCollisions,
     });
   };
 
@@ -307,15 +355,21 @@ export async function executeFourWaveSwarm(params: {
   };
 
   // =========================================================
-  // WAVE 0 — Fast Repo Symbol Map & Live Skill Scout (Parallel)
+  // WAVE 0 — Layer 0 (Local Privacy & Map) + Layer 2 (Skill Scout)
   // =========================================================
   const tW0 = performance.now();
+  markLayerActive(0);
   waves[0] = { ...waves[0], status: 'working', detail: 'Mapping project & checking guides…' };
   emit();
 
+  const shouldRunScout = activeLayerSet.has(2) && Boolean(params.scoutRunner);
+  if (shouldRunScout) {
+    markLayerActive(2);
+  }
+
   const [symbolRes, scoutRes] = await Promise.allSettled([
     Promise.resolve(params.symbolMap ?? buildCompressedSymbolMap([])),
-    params.scoutRunner ? params.scoutRunner() : Promise.resolve(null),
+    shouldRunScout && params.scoutRunner ? params.scoutRunner() : Promise.resolve(null),
   ]);
 
   if (symbolRes.status === 'fulfilled') {
@@ -333,9 +387,20 @@ export async function executeFourWaveSwarm(params: {
     detail:
       scoutRes.status === 'fulfilled' && scoutRes.value
         ? 'Project mapped + fresh web guide attached'
-        : 'Ready with attached guides',
+        : activeLayerSet.has(2)
+          ? 'Ready with attached guides'
+          : 'Quick local intake complete',
   };
-  emit();
+
+  // Layer 1 Director & dynamic 7-layer account reservation (protects Director slot & 25% reserve)
+  markLayerActive(1);
+  const layerMap = computeLayerAssignments({
+    accounts: params.accounts,
+    preset: params.preset,
+    desiredBuilderLanes: maxBuilderLanes,
+    layerOverrides: params.layerOverrides,
+    preSwitchPct,
+  });
 
   // Dynamic role assignment from live healthy accounts (85% pre-switch enforced)
   const roles = dispatchSwarmRoles({
@@ -345,44 +410,57 @@ export async function executeFourWaveSwarm(params: {
     roleOverrides: params.roleOverrides,
     preSwitchPct,
   });
+  emit();
 
   // =========================================================
-  // WAVE 1 — Chief Architect & Shared Contract Lock (+ Best-of-N Race)
+  // WAVE 1 — Layer 3 Contract Lock (+ Best-of-N Race)
   // =========================================================
   const tW1 = performance.now();
-  waves[1] = {
-    ...waves[1],
-    status: 'working',
-    detail:
-      params.multiAiBestAnswer && roles.racerPool.length >= 2
-        ? `Racing ${roles.racerPool.length} models for best plan…`
-        : 'Designing shared plan & types…',
-  };
+  let lockedContract: LockedInterfaceContract | null = null;
 
   const archLane: WaveLaneTelemetry = {
     id: `${params.sessionId}-w1-arch`,
     wave: 1,
     roleLabel: 'Chief Architect',
     title: 'Shared Plan & Interface Contract',
-    accountName: roles.architect?.name ?? 'Unavailable',
-    model: roles.architect?.model ?? '—',
-    providerGroup: roles.architect?.group ?? 'none',
+    accountName: layerMap.slots[3].primaryAccount?.name ?? roles.architect?.name ?? 'Unavailable',
+    model: layerMap.slots[3].primaryAccount?.model ?? roles.architect?.model ?? '—',
+    providerGroup: layerMap.slots[3].primaryAccount?.group ?? roles.architect?.group ?? 'none',
     status: 'working',
     latencyMs: null,
     totalTokens: 0,
     tokensPerSec: null,
     outputText: '',
   };
-  lanes.push(archLane);
-  emit();
 
   const archPrompt = `${blackboard.buildWorkerContext()}\n\nBreak this request into a clean shared contract with JSON keys: summary, sharedTypes (TypeScript interfaces), coreGoals (1-3 strings), smartUpgrades (2-3 strings), and tasks (2 to ${maxBuilderLanes} independent parallel tasks with id, title, ownedFiles, complexity "fast"|"complex"|"polish", description). Keep explanations plain and jargon-free.`;
   const archSys =
     'You are the Chief Architect. Elevate the user request 2-3 levels above baseline with clean architecture, responsive polish, error/loading states, and zero conflicting file ownership. Return valid JSON matching the requested schema.';
 
-  let lockedContract: LockedInterfaceContract | null = null;
+  if (!activeLayerSet.has(3)) {
+    waves[1] = {
+      ...waves[1],
+      status: 'done',
+      elapsedMs: 0,
+      detail: 'Quick Fix path — skipped full contract lock',
+    };
+  } else {
+    markLayerActive(3);
+    waves[1] = {
+      ...waves[1],
+      status: 'working',
+      detail:
+        params.multiAiBestAnswer && roles.racerPool.length >= 2
+          ? `Racing ${roles.racerPool.length} models for best plan…`
+          : 'Designing shared plan & types…',
+    };
+    lanes.push(archLane);
+    emit();
+  }
 
-  if (params.multiAiBestAnswer && roles.racerPool.length >= 2) {
+  if (!activeLayerSet.has(3)) {
+    // Intentionally skipped on Quick Fix graph [0, 1, 4, 6]
+  } else if (params.multiAiBestAnswer && roles.racerPool.length >= 2) {
     raceResult = await runSpeculativeRace({
       racers: roles.racerPool,
       prompt: archPrompt,
@@ -461,50 +539,71 @@ export async function executeFourWaveSwarm(params: {
     blackboard.lockContract(lockedContract);
   }
 
-  waves[1] = {
-    ...waves[1],
-    status: lockedContract ? 'done' : archLane.status === 'error' ? 'error' : 'done',
-    elapsedMs: Math.round(performance.now() - tW1),
-    detail: lockedContract
-      ? raceResult?.winner
-        ? `Best answer picked from ${raceResult.runnersUp.length + 1} models · ${lockedContract.tasks.length} parallel tasks`
-        : `Locked contract with ${lockedContract.tasks.length} parallel tasks`
-      : 'Contract unavailable — falling back to direct parallel lanes',
-  };
+  if (activeLayerSet.has(3)) {
+    waves[1] = {
+      ...waves[1],
+      status: lockedContract ? 'done' : archLane.status === 'error' ? 'error' : 'done',
+      elapsedMs: Math.round(performance.now() - tW1),
+      detail: lockedContract
+        ? raceResult?.winner
+          ? `Best answer picked from ${raceResult.runnersUp.length + 1} models · ${lockedContract.tasks.length} parallel tasks`
+          : `Locked contract with ${lockedContract.tasks.length} parallel tasks`
+        : 'Contract unavailable — falling back to direct parallel lanes',
+    };
+  }
   emit();
 
   // =========================================================
-  // WAVE 2 — Massive Parallel Fan-Out (Up to 15 concurrent lanes)
+  // WAVE 2 — Layer 4 Parallel Build Swarm (Zero File-Collision Enforced)
   // =========================================================
   const tW2 = performance.now();
-  const buildTasks: InterfaceContractTask[] =
+  const rawBuildTasks: InterfaceContractTask[] =
     lockedContract && lockedContract.tasks.length > 0
       ? lockedContract.tasks
-      : [
-          {
-            id: 'lane-core',
-            title: 'Core Implementation',
-            ownedFiles: [],
-            complexity: 'fast',
-            description: 'Build the main clean, modular solution for the user request.',
-          },
-          {
-            id: 'lane-polish',
-            title: 'Design & Edge-Case Polish',
-            ownedFiles: [],
-            complexity: 'polish',
-            description: 'Ensure responsive layout, calm animations, loading/empty/error states, and accessibility.',
-          },
-        ];
+      : !activeLayerSet.has(3)
+        ? [
+            {
+              id: 'lane-quick-fix',
+              title: 'Focused Quick Fix',
+              ownedFiles: [],
+              complexity: 'fast',
+              description: 'Apply the requested focused fix cleanly with minimal changes.',
+            },
+          ]
+        : [
+            {
+              id: 'lane-core',
+              title: 'Core Implementation',
+              ownedFiles: [],
+              complexity: 'fast',
+              description: 'Build the main clean, modular solution for the user request.',
+            },
+            {
+              id: 'lane-polish',
+              title: 'Design & Edge-Case Polish',
+              ownedFiles: [],
+              complexity: 'polish',
+              description: 'Ensure responsive layout, calm animations, loading/empty/error states, and accessibility.',
+            },
+          ];
+
+  const partitioned = partitionFileOwnership(rawBuildTasks);
+  const buildTasks = partitioned.tasks;
+  resolvedFileCollisions = partitioned.resolvedCollisions.length;
+  markLayerActive(4, { builderLanes: buildTasks.length });
 
   waves[2] = {
     ...waves[2],
     status: 'working',
-    detail: `Running ${buildTasks.length} parallel lane${buildTasks.length === 1 ? '' : 's'}…`,
+    detail: `Running ${buildTasks.length} parallel lane${buildTasks.length === 1 ? '' : 's'}${
+      resolvedFileCollisions > 0 ? ` · prevented ${resolvedFileCollisions} file overlap${resolvedFileCollisions === 1 ? '' : 's'}` : ''
+    }…`,
   };
 
+  const builderCandidates =
+    layerMap.slots[4].assignedAccounts.length > 0 ? layerMap.slots[4].assignedAccounts : roles.builders;
   const assignedBuilders = buildTasks.map(
-    (_, idx) => roles.builders[idx % Math.max(1, roles.builders.length)] ?? roles.architect
+    (_, idx) => builderCandidates[idx % Math.max(1, builderCandidates.length)] ?? roles.architect
   );
 
   const w2Lanes: WaveLaneTelemetry[] = buildTasks.map((task, idx) => ({
@@ -533,8 +632,8 @@ export async function executeFourWaveSwarm(params: {
       const taskPrompt = blackboard.buildWorkerContext(task);
       const taskSys =
         task.complexity === 'polish'
-          ? 'You are the Design & Motion Polisher. Focus strictly on clean layout, high-contrast colors, calm low-cost CSS animations, mobile reflow, and empty/loading/error states. Keep it concise.'
-          : 'You are a Parallel Builder. Implement only your assigned owned files adhering strictly to the Shared Types contract. Keep code modular, clean, and minimal.';
+          ? 'You are the Design & Motion Polisher. Focus strictly on clean layout, high-contrast colors, calm low-cost CSS animations, mobile reflow, and empty/loading/error states. Return code inside fenced blocks labeled with the file path (e.g. ```tsx:src/Component.tsx).'
+          : 'You are a Parallel Builder. Implement only your assigned owned files adhering strictly to the Shared Types contract. Return complete code inside fenced blocks labeled with the file path (e.g. ```tsx:src/Component.tsx). Keep code modular, clean, and minimal.';
 
       const failover = await invokeWithAutoFailover({
         accounts: params.accounts,
@@ -581,6 +680,22 @@ export async function executeFourWaveSwarm(params: {
         targetLane.status = failover.switchedFrom ? 'switched' : 'done';
         targetLane.outputText = res.outputText;
         if (failover.switchedFrom) {
+          const repair = planLayerSelfRepair({
+            layerId: 4,
+            taskTitle: task.title,
+            failedAccountId: failover.attempts[0]?.accountId ?? preferred?.id ?? 'unknown',
+            failedAccountName: failover.switchedFrom,
+            reason: failover.attempts[0]?.reason ?? `Recovered ${task.title}`,
+            statusCode: failover.attempts[0]?.status,
+            accounts: params.accounts,
+            directorReservedAccountId: layerMap.directorReservedAccountId,
+            preSwitchPct,
+          });
+          layerRepairs.push({
+            ...repair,
+            replacementAccountName: res.accountName,
+            strategy: 'reroute-account',
+          });
           rotations.push({
             id: `rot-w2-${task.id}-${Date.now()}`,
             fromName: failover.switchedFrom,
@@ -607,15 +722,25 @@ export async function executeFourWaveSwarm(params: {
   emit();
 
   // =========================================================
-  // WAVE 3 — Independent Cross-Provider Audit + Parallel Verification
+  // WAVE 3 — Layer 5 Independent Cross-Provider Audit + Parallel Verification
   // =========================================================
   const tW3 = performance.now();
-  waves[3] = {
-    ...waves[3],
-    status: 'working',
-    detail: '2nd AI reviewing diffs & running checks…',
-  };
+  let distinctAuditorProvider = false;
 
+  if (!activeLayerSet.has(5)) {
+    waves[3] = {
+      ...waves[3],
+      status: 'done',
+      elapsedMs: 0,
+      detail: 'Quick Fix path — skipped full cross-provider audit',
+    };
+  } else {
+  const auditCandidates = rankAccountsForLane({
+    accounts: params.accounts,
+    purpose: 'audit',
+    preSwitchPct,
+    avoidGroups: builderGroupsUsed,
+  });
   const reDispatched = dispatchSwarmRoles({
     accounts: params.accounts,
     preset: params.preset,
@@ -623,15 +748,20 @@ export async function executeFourWaveSwarm(params: {
     roleOverrides: params.roleOverrides,
     preSwitchPct,
   });
+  const preferredAuditAcc =
+    layerMap.slots[5].isManualOverride && layerMap.slots[5].primaryAccount
+      ? layerMap.slots[5].primaryAccount
+      : auditCandidates[0]?.account ?? reDispatched.auditor;
+  const expectDistinctAudit = Boolean(
+    preferredAuditAcc && builderGroupsUsed.size > 0 && !builderGroupsUsed.has(preferredAuditAcc.group)
+  );
+  markLayerActive(5, { distinctProvider: expectDistinctAudit });
 
-  // Ensure auditor tries a different healthy provider family from builders whenever available
-  const auditCandidates = rankAccountsForLane({
-    accounts: params.accounts,
-    purpose: 'audit',
-    preSwitchPct,
-    avoidGroups: builderGroupsUsed,
-  });
-  const preferredAuditAcc = auditCandidates[0]?.account ?? reDispatched.auditor;
+  waves[3] = {
+    ...waves[3],
+    status: 'working',
+    detail: '2nd AI reviewing diffs & running checks…',
+  };
 
   const auditLane: WaveLaneTelemetry = {
     id: `${params.sessionId}-w3-audit`,
@@ -663,7 +793,6 @@ export async function executeFourWaveSwarm(params: {
   });
   trackAttemptFailures(auditFailover.attempts);
 
-  let distinctAuditorProvider = false;
   if (auditFailover.result && auditFailover.result.ok) {
     trackSuccess(auditFailover.result);
     const audAcc = params.accounts.find((a) => a.id === auditFailover.result!.accountId);
@@ -742,7 +871,9 @@ export async function executeFourWaveSwarm(params: {
         ? 'Could not run 2nd-AI check'
         : `${distinctAuditorProvider ? 'Checked by 2nd AI provider' : 'Checked'} · ${findings.length} finding${findings.length === 1 ? '' : 's'}${healedCount > 0 ? ` · ${healedCount} fixed` : ''}`,
   };
+  }
 
+  markLayerActive(6);
   const totalWallMs = Math.round(performance.now() - tAllStart);
   const speedupMultiplier =
     totalWallMs > 0 && summedWorkerMs > 0
@@ -767,5 +898,10 @@ export async function executeFourWaveSwarm(params: {
     findings,
     rotations,
     healedCount,
+    complexityProfile: layerPlan.profile,
+    activeLayers: layerPlan.activeLayers,
+    activeLayerTrail,
+    layerRepairs,
+    resolvedFileCollisions,
   };
 }

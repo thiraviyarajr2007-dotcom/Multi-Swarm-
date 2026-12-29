@@ -2,6 +2,11 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as http from 'http';
 import { SecretVault } from './secretVault';
+import {
+  ExtensionAccountMeta,
+  ExtensionGatewayKeyRecord,
+  ExtensionGatewayServer,
+} from './gatewayServer';
 
 const LOCAL_OAUTH_HOST = '127.0.0.1';
 const LOCAL_OAUTH_PORT = 54321;
@@ -130,7 +135,11 @@ interface WebviewIncomingMessage {
     | 'START_LOCAL_OAUTH_CALLBACK'
     | 'HITL_REQUEST'
     | 'SWARM_MODE_CHANGE'
-    | 'CONTRACT_SNAPSHOT';
+    | 'CONTRACT_SNAPSHOT'
+    | 'START_GATEWAY'
+    | 'STOP_GATEWAY'
+    | 'GATEWAY_STATUS'
+    | 'SYNC_GATEWAY_KEYS';
   payload?: Record<string, unknown>;
 }
 
@@ -142,7 +151,8 @@ export class QuantaPoolViewProvider implements vscode.WebviewViewProvider {
     private readonly extensionUri: vscode.Uri,
     private readonly vault: SecretVault,
     private readonly globalState: vscode.Memento,
-    private readonly openCommandCenter: (initialTab?: string) => void
+    private readonly openCommandCenter: (initialTab?: string) => void,
+    private readonly gateway: ExtensionGatewayServer
   ) {}
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -154,7 +164,7 @@ export class QuantaPoolViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = buildWebviewHtml(webviewView.webview, this.extensionUri, 'compact-sidebar');
 
     webviewView.webview.onDidReceiveMessage(async (msg: WebviewIncomingMessage) => {
-      await handleWebviewMessage(msg, webviewView.webview, this.vault, this.globalState, this.openCommandCenter);
+      await handleWebviewMessage(msg, webviewView.webview, this.vault, this.globalState, this.openCommandCenter, this.gateway);
     });
   }
 
@@ -168,7 +178,8 @@ async function handleWebviewMessage(
   webview: vscode.Webview,
   vault: SecretVault,
   globalState: vscode.Memento,
-  openCommandCenter: (initialTab?: string) => void
+  openCommandCenter: (initialTab?: string) => void,
+  gateway: ExtensionGatewayServer
 ): Promise<void> {
   switch (msg.type) {
     case 'READY': {
@@ -310,6 +321,56 @@ async function handleWebviewMessage(
       }
       return;
     }
+    case 'SYNC_GATEWAY_KEYS': {
+      const incoming = msg.payload?.keys;
+      if (Array.isArray(incoming)) {
+        const safe = incoming.filter(
+          (item): item is ExtensionGatewayKeyRecord =>
+            Boolean(item && typeof item === 'object' && typeof (item as { keyHash?: unknown }).keyHash === 'string')
+        );
+        await globalState.update('quantapool.gatewayKeys.v1', safe);
+      }
+      return;
+    }
+    case 'START_GATEWAY': {
+      const port = vscode.workspace.getConfiguration('quantapool').get<number>('gatewayPort', 8787);
+      try {
+        const endpoint = await gateway.start(port);
+        webview.postMessage({
+          type: 'GATEWAY_STATUS_RESULT',
+          source: 'extension',
+          payload: { running: true, endpoint },
+        });
+      } catch (err) {
+        webview.postMessage({
+          type: 'GATEWAY_STATUS_RESULT',
+          source: 'extension',
+          payload: {
+            running: false,
+            endpoint: gateway.getEndpoint(),
+            error: err instanceof Error ? err.message : 'Unable to start local gateway.',
+          },
+        });
+      }
+      return;
+    }
+    case 'STOP_GATEWAY': {
+      await gateway.stop();
+      webview.postMessage({
+        type: 'GATEWAY_STATUS_RESULT',
+        source: 'extension',
+        payload: { running: false, endpoint: gateway.getEndpoint() },
+      });
+      return;
+    }
+    case 'GATEWAY_STATUS': {
+      webview.postMessage({
+        type: 'GATEWAY_STATUS_RESULT',
+        source: 'extension',
+        payload: { running: gateway.isRunning(), endpoint: gateway.getEndpoint() },
+      });
+      return;
+    }
   }
 }
 
@@ -339,7 +400,18 @@ export function activate(context: vscode.ExtensionContext): void {
   let commandPanel: vscode.WebviewPanel | undefined;
 
   const GLOBAL_ACCOUNTS_META_KEY = 'quantapool.accountsMeta.v2';
-  const storedAccountsMeta = context.globalState.get<unknown[]>(GLOBAL_ACCOUNTS_META_KEY, []);
+  const GLOBAL_GATEWAY_KEYS_KEY = 'quantapool.gatewayKeys.v1';
+  const storedAccountsMeta = context.globalState.get<ExtensionAccountMeta[]>(GLOBAL_ACCOUNTS_META_KEY, []);
+
+  const gateway = new ExtensionGatewayServer(
+    vault,
+    () => context.globalState.get<ExtensionGatewayKeyRecord[]>(GLOBAL_GATEWAY_KEYS_KEY, []),
+    async (next) => {
+      await context.globalState.update(GLOBAL_GATEWAY_KEYS_KEY, next);
+    },
+    () => context.globalState.get<ExtensionAccountMeta[]>(GLOBAL_ACCOUNTS_META_KEY, [])
+  );
+  activeExtensionGateway = gateway;
 
   const openCommandCenter = (initialTab = 'studio') => {
     if (commandPanel) {
@@ -370,7 +442,7 @@ export function activate(context: vscode.ExtensionContext): void {
         await context.globalState.update(GLOBAL_ACCOUNTS_META_KEY, nextMeta);
       }
       if (commandPanel) {
-        await handleWebviewMessage(msg, commandPanel.webview, vault, context.globalState, openCommandCenter);
+        await handleWebviewMessage(msg, commandPanel.webview, vault, context.globalState, openCommandCenter, gateway);
       }
     });
     commandPanel.onDidDispose(() => {
@@ -382,7 +454,8 @@ export function activate(context: vscode.ExtensionContext): void {
     context.extensionUri,
     vault,
     context.globalState,
-    openCommandCenter
+    openCommandCenter,
+    gateway
   );
 
   context.subscriptions.push(
@@ -395,6 +468,21 @@ export function activate(context: vscode.ExtensionContext): void {
         source: 'extension',
         payload: { from: 'Current Primary', to: 'Next Healthy Tier', reason: 'Manual rotation command' },
       });
+    }),
+    vscode.commands.registerCommand('quantapool.startGateway', async () => {
+      const port = vscode.workspace.getConfiguration('quantapool').get<number>('gatewayPort', 8787);
+      try {
+        const endpoint = await gateway.start(port);
+        void vscode.window.showInformationMessage(`QuantaPool local gateway running at ${endpoint}`);
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Could not start QuantaPool gateway: ${err instanceof Error ? err.message : 'port unavailable'}`
+        );
+      }
+    }),
+    vscode.commands.registerCommand('quantapool.stopGateway', async () => {
+      await gateway.stop();
+      void vscode.window.showInformationMessage('QuantaPool local gateway stopped.');
     }),
     vscode.window.registerUriHandler({
       async handleUri(uri: vscode.Uri) {
@@ -417,10 +505,18 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       },
     }),
-    { dispose: () => stopLocalOAuthCallbackServer() }
+    {
+      dispose: () => {
+        stopLocalOAuthCallbackServer();
+        void gateway.stop();
+      },
+    }
   );
 }
 
+let activeExtensionGateway: ExtensionGatewayServer | undefined;
+
 export function deactivate(): void {
   stopLocalOAuthCallbackServer();
+  void activeExtensionGateway?.stop();
 }

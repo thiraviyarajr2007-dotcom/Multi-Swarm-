@@ -1102,3 +1102,109 @@ test('Phase F.1: Privacy Shield masks QA report test secrets & /auth/callback ha
   assert.ok(serverSrc.includes('validGoogleClientId'));
   assert.ok(fs.existsSync('scripts/verify-deployment.mjs'));
 });
+
+// ============================================================
+// PHASE G — DEPENDENCIES, BUNDLE SPLITTING, FONTS & EXPRESS CONTRACT
+// ============================================================
+
+test('Phase G.1: package.json declares explicit compatible versions, react-is, and clean scripts', () => {
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as {
+    name?: string;
+    scripts?: Record<string, string>;
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  assert.equal(pkg.name, 'quantapool-multi-swarm');
+  assert.equal(pkg.dependencies?.react, '19.0.1');
+  assert.equal(pkg.dependencies?.['react-dom'], '19.0.1');
+  assert.equal(pkg.dependencies?.['react-is'], '19.0.0');
+  assert.equal(pkg.dependencies?.vite, '8.4.6');
+  assert.equal(pkg.dependencies?.recharts, '3.11.3');
+  assert.equal(pkg.devDependencies?.esbuild, '0.28.2');
+  assert.ok(pkg.scripts?.start?.includes('NODE_ENV=production'));
+  assert.ok(pkg.scripts?.test?.includes('productionAudit.test.ts'));
+  assert.ok(pkg.scripts?.['verify:deploy']?.includes('verify-deployment.mjs'));
+
+  const indexHtml = fs.readFileSync('index.html', 'utf8');
+  assert.ok(!indexHtml.includes('fonts.googleapis.com'), 'Google Fonts must not block critical path');
+  assert.ok(!indexHtml.includes('fonts.gstatic.com'), 'Google Fonts preconnect must be removed');
+
+  const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.ok(appSrc.includes('lazy(') && appSrc.includes('<Suspense'));
+  assert.ok(appSrc.includes('AccountsPowerView'));
+  assert.ok(appSrc.includes('SkillsPluginsView'));
+  assert.ok(appSrc.includes('SafetySpeedView'));
+});
+
+test('Phase G.2: createApp serves /, /auth/callback, error state, secret-free /api/health, and rejects empty verify key', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'test';
+  const { createApp } = await import('../../server.ts');
+  const app = await createApp({ isProd: true });
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // /auth/callback bare probe -> HTTP 200 branded HTML
+    const cbRes = await fetch(`${base}/auth/callback`);
+    const cbHtml = await cbRes.text();
+    assert.equal(cbRes.status, 200);
+    assert.ok(cbHtml.includes('QuantaPool'));
+    assert.ok(cbHtml.includes('Return to QuantaPool'));
+    assert.ok(!/postMessage\([^)]*['"]\*['"]\)/.test(cbHtml));
+
+    // /auth/callback?error=access_denied -> HTTP 400 recovery HTML
+    const cbErrRes = await fetch(`${base}/auth/callback?error=access_denied`);
+    const cbErrHtml = await cbErrRes.text();
+    assert.equal(cbErrRes.status, 400);
+    assert.ok(cbErrHtml.includes('Return to QuantaPool'));
+
+    // /api/health -> HTTP 200 secret-free JSON
+    const healthRes = await fetch(`${base}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthRaw = await healthRes.text();
+    assert.ok(!/AIza|sk-|gsk_|GEMINI_API_KEY|GOOGLE_CLIENT_SECRET/.test(healthRaw));
+    const healthJson = JSON.parse(healthRaw) as { ok?: boolean };
+    assert.equal(healthJson.ok, true);
+
+    // Unknown /api/* -> JSON 404
+    const api404 = await fetch(`${base}/api/nonexistent`);
+    assert.equal(api404.status, 404);
+    assert.ok((api404.headers.get('content-type') || '').includes('application/json'));
+
+    // Invalid (empty) key verification returns ok: false
+    const verifyRes = await fetch(`${base}/api/provider/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        group: 'groq',
+        verifyUrl: 'https://api.groq.com/openai/v1/models',
+        apiKey: '',
+      }),
+    });
+    assert.equal(verifyRes.status, 401);
+    const verifyJson = (await verifyRes.json()) as { ok?: boolean };
+    assert.equal(verifyJson.ok, false);
+
+    // Missing production asset returns branded 404 (not SPA HTML) when dist exists
+    if (fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'))) {
+      const rootRes = await fetch(`${base}/`);
+      const rootHtml = await rootRes.text();
+      assert.equal(rootRes.status, 200);
+      assert.ok(rootHtml.includes('id="root"'));
+
+      const missingAsset = await fetch(`${base}/assets/does-not-exist.js`);
+      assert.equal(missingAsset.status, 404);
+      const assetHtml = await missingAsset.text();
+      assert.ok(assetHtml.includes('Asset not found'));
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.env.NODE_ENV = prevNodeEnv;
+  }
+});
+

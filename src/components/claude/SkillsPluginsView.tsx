@@ -6,7 +6,6 @@ import {
   Link2,
   Pin,
   Plus,
-  RotateCcw,
   Trash2,
   Trophy,
   Zap,
@@ -14,24 +13,25 @@ import {
 import { ScoutedSkill, parseFriendlySkillMarkdown } from '../../engine/skillScout';
 import { ConnectedAccount } from '../../engine/quotaMath';
 import {
-  RoleOverrides,
   SWARM_PRESET_LABELS,
   SwarmExecutionPreset,
-  SwarmRoleId,
 } from '../../engine/roleDispatcher';
 import { SimplePlugin } from '../../store/superAgentStore';
+import { LayerId, LayerOverrides } from '../../config/swarmLayers';
+import { SevenLayerTeamMap } from './SevenLayerTeamMap';
 
 interface SkillsPluginsViewProps {
   accounts: ConnectedAccount[];
   swarmPreset: SwarmExecutionPreset;
-  roleOverrides: RoleOverrides;
+  layerOverrides: LayerOverrides;
+  autoSwitchThresholdPct: number;
   skills: ScoutedSkill[];
   plugins: SimplePlugin[];
   serverGeminiConfigured: boolean | null;
   isScouting: boolean;
   onSetSwarmPreset: (preset: SwarmExecutionPreset) => void;
-  onSetRoleOverride: (role: SwarmRoleId, accountId: string | null) => void;
-  onClearRoleOverrides: () => void;
+  onSetLayerOverride: (layerId: LayerId, accountId: string | null) => void;
+  onAutoAssignLayers: () => void;
   onRunLiveScout: (query: string) => Promise<{ ok: boolean; error?: string }>;
   onImportUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
   onToggleSkillPin: (id: string) => void;
@@ -40,15 +40,6 @@ interface SkillsPluginsViewProps {
   onRemoveSkill: (id: string) => void;
   onTogglePlugin: (id: string) => void;
 }
-
-const TEAM_ROLES: Array<{ id: SwarmRoleId; label: string; hint: string }> = [
-  { id: 'architect', label: 'Lead Planner', hint: 'Strongest reasoning model for the shared plan.' },
-  { id: 'scout', label: 'Web Research Guide', hint: 'Fast search-enabled model for up-to-date tips.' },
-  { id: 'builder', label: 'Parallel Builders', hint: 'Fastest accounts running side-by-side lanes.' },
-  { id: 'designer', label: 'Design & Motion Polisher', hint: 'Refines spacing, contrast, and responsive layout.' },
-  { id: 'auditor', label: '2nd-AI Quality Checker', hint: 'Auto-uses a different provider from Builders.' },
-  { id: 'verifier', label: 'Quick Fixer & Checker', hint: 'Handles final checks and quick patches.' },
-];
 
 const PRESET_CARDS: Array<{ id: SwarmExecutionPreset; icon: typeof Zap }> = [
   { id: 'max-free', icon: Zap },
@@ -59,14 +50,15 @@ const PRESET_CARDS: Array<{ id: SwarmExecutionPreset; icon: typeof Zap }> = [
 export function SkillsPluginsView({
   accounts,
   swarmPreset,
-  roleOverrides,
+  layerOverrides,
+  autoSwitchThresholdPct,
   skills,
   plugins,
   serverGeminiConfigured,
   isScouting,
   onSetSwarmPreset,
-  onSetRoleOverride,
-  onClearRoleOverrides,
+  onSetLayerOverride,
+  onAutoAssignLayers,
   onRunLiveScout,
   onImportUrl,
   onToggleSkillPin,
@@ -118,15 +110,13 @@ export function SkillsPluginsView({
     setShowPaste(false);
   };
 
-  const overrideCount = Object.keys(roleOverrides).length;
-
   return (
     <div className="mx-auto max-w-5xl space-y-8">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-[#F5F5F5]">Team &amp; Skills</h1>
           <p className="mt-1 text-sm text-[#A1A1AA]">
-            Choose a 1-click team preset, assign specific accounts to any role, and attach live guides.
+            Manage your 7-layer team map, pick a 1-click preset, and attach live guides.
           </p>
         </div>
 
@@ -141,21 +131,19 @@ export function SkillsPluginsView({
         </button>
       </div>
 
+      {/* 7-Layer Team Map (Layer 1 Always-On Director pinned at top) */}
+      <SevenLayerTeamMap
+        accounts={accounts}
+        preset={swarmPreset}
+        layerOverrides={layerOverrides}
+        autoSwitchThresholdPct={autoSwitchThresholdPct}
+        onSetLayerOverride={onSetLayerOverride}
+        onAutoAssignLayers={onAutoAssignLayers}
+      />
+
       {/* Team Setup Presets */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-[#F5F5F5]">Team Setup Presets</h2>
-          {overrideCount > 0 && (
-            <button
-              type="button"
-              onClick={onClearRoleOverrides}
-              className="inline-flex items-center gap-1 text-[11px] text-[#A1A1AA] hover:text-[#F5F5F5] cursor-pointer"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Reset custom roles ({overrideCount})
-            </button>
-          )}
-        </div>
+        <h2 className="text-sm font-semibold text-[#F5F5F5]">Team Setup Presets</h2>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           {PRESET_CARDS.map(({ id, icon: Icon }) => {
             const meta = SWARM_PRESET_LABELS[id];
@@ -185,42 +173,6 @@ export function SkillsPluginsView({
               </button>
             );
           })}
-        </div>
-
-        {/* Manual Role Override Selectors */}
-        <div className="rounded-2xl border border-[#262626] bg-[#141414] p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-[#F5F5F5]">Custom Role Mapping</h3>
-              <p className="text-xs text-[#71717A]">
-                Leave any role on Automatic to let QuantaPool pick the healthiest, fastest account dynamically.
-              </p>
-            </div>
-          </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {TEAM_ROLES.map((role) => (
-              <div key={role.id} className="space-y-1">
-                <label htmlFor={`role-${role.id}`} className="block text-xs font-medium text-[#F5F5F5]">
-                  {role.label}
-                </label>
-                <select
-                  id={`role-${role.id}`}
-                  data-testid={`role-select-${role.id}`}
-                  value={roleOverrides[role.id] ?? ''}
-                  onChange={(e) => onSetRoleOverride(role.id, e.target.value || null)}
-                  className="w-full rounded-xl border border-[#262626] bg-[#0A0A0A] px-3 py-2 text-xs text-[#F5F5F5] focus:border-[#D97757]/60 focus:outline-none"
-                >
-                  <option value="">Automatic (Preset)</option>
-                  {accounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.name} ({acc.groupLabel})
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[10px] text-[#71717A]">{role.hint}</p>
-              </div>
-            ))}
-          </div>
         </div>
       </section>
 

@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import { pathToFileURL } from 'url';
 import { performance } from 'perf_hooks';
 import { GoogleGenAI } from '@google/genai';
 
@@ -104,7 +105,9 @@ function extractUsage(interaction: unknown): { inputTokens: number; outputTokens
   return { inputTokens, outputTokens, totalTokens };
 }
 
-async function createApp() {
+export async function createApp(options?: { isProd?: boolean }) {
+  const useProdStatic = options?.isProd ?? isProd;
+  const isTestEnv = process.env.NODE_ENV === 'test';
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -741,13 +744,15 @@ async function createApp() {
   });
 
   // Mount Vite middleware in dev, static dist in prod with branded 404 recovery page
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+  if (!useProdStatic) {
+    if (!isTestEnv) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    }
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexHtml = path.join(distDir, 'index.html');
@@ -798,12 +803,22 @@ async function createApp() {
     }
   }
 
-  app.listen(PORT, HOST, () => {
-    console.log(`QuantaPool server listening on port ${PORT} (${isProd ? 'production' : 'development'})`);
-  });
+  return app;
 }
 
-createApp().catch((err) => {
-  console.error('Failed to start QuantaPool server:', err);
-  process.exit(1);
-});
+const isMainEntry =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (process.env.NODE_ENV !== 'test' && isMainEntry) {
+  createApp()
+    .then((app) => {
+      app.listen(PORT, HOST, () => {
+        console.log(`QuantaPool server listening on port ${PORT} (${isProd ? 'production' : 'development'})`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start QuantaPool server:', err);
+      process.exit(1);
+    });
+}

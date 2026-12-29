@@ -53,12 +53,12 @@ export function CompactAntigravityPanel({
       </div>
 
       <div className="p-4 space-y-4">
-        <div className="rounded-xl border border-[#262626] bg-[#0A0A0A] p-3">
+        <div className="rounded-xl border border-[#262626] bg-[#0A0A0A] p-3" aria-live="polite">
           <p className="text-[11px] text-[#A1A1AA]">Connected accounts</p>
           <p className="mt-0.5 text-lg font-semibold text-[#F5F5F5] tabular-nums">
             {summary.readyCount} ready
           </p>
-          <p className="text-[11px] text-[#71717A] tabular-nums">
+          <p className="text-[11px] text-[#9A9AA3] tabular-nums">
             {summary.totalRequestsLogged} calls · {summary.avgLatencyMs !== null ? `${summary.avgLatencyMs}ms avg` : 'Not measured yet'}
           </p>
         </div>
@@ -106,9 +106,10 @@ export function CompactAntigravityPanel({
             type="text"
             value={text}
             onChange={(e) => setText(e.target.value)}
+            aria-label="Describe what to build"
             placeholder={accounts.length === 0 ? 'Connect an account first…' : 'Ask your agents to build…'}
             disabled={accounts.length === 0}
-            className="flex-1 rounded-xl border border-[#262626] bg-[#0A0A0A] px-3 py-2 text-xs text-[#F5F5F5] placeholder:text-[#71717A] focus:border-[#D97757]/60 focus:outline-none disabled:opacity-50"
+            className="flex-1 rounded-xl border border-[#262626] bg-[#0A0A0A] px-3 py-2 text-xs text-[#F5F5F5] placeholder:text-[#9A9AA3] focus:border-[#D97757]/60 focus:outline-none disabled:opacity-50"
           />
           <button
             type="submit"

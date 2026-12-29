@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: quantapool-gateway
+    runtime: docker
+    dockerfilePath: ./gateway/deploy/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: GATEWAY_HOST
+        value: 0.0.0.0
+      - key: GATEWAY_PORT
+        value: "8787"
+      - key: GATEWAY_KEY_HASHES
+        sync: false
+      - key: GATEWAY_ALLOWED_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false

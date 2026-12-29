@@ -100,7 +100,7 @@ const AccountRailRow = memo(function AccountRailRow({
         onClick={() => onTogglePin(account.id)}
         aria-label={account.pinned ? `Unpin ${account.name}` : `Pin ${account.name}`}
         className={`shrink-0 rounded-md p-1 transition-colors cursor-pointer ${
-          account.pinned ? 'text-[#D97757]' : 'text-[#52525B] opacity-0 group-hover:opacity-100 hover:text-[#A1A1AA]'
+          account.pinned ? 'text-[#D97757]' : 'text-[#8F8F98] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-[#F5F5F5]'
         }`}
       >
         <Pin className="h-3 w-3" />
@@ -148,7 +148,7 @@ export function AccountsLeftRail({
         <div className="flex items-center justify-between gap-2">
           <div>
             <p className="text-xs font-semibold text-[#F5F5F5]">Accounts</p>
-            <p className="text-[11px] text-[#71717A] tabular-nums">
+            <p className="text-[11px] text-[#9A9AA3] tabular-nums" aria-live="polite">
               {accounts.length === 0 ? 'None connected' : `${readyCount} ready · ${accounts.length} saved`}
             </p>
           </div>
@@ -181,7 +181,7 @@ export function AccountsLeftRail({
         {accounts.length === 0 ? (
           <div className="px-3 py-6 text-center space-y-3">
             <p className="text-xs font-medium text-[#A1A1AA]">No accounts yet</p>
-            <p className="text-[11px] leading-relaxed text-[#71717A]">
+            <p className="text-[11px] leading-relaxed text-[#9A9AA3]">
               Connect your first provider account to track real usage and auto-switch on limits.
             </p>
             {serverGeminiConfigured && !hasBuiltIn && (

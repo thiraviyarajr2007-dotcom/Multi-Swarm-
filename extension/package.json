@@ -17,6 +17,8 @@
     "onCommand:quantapool.openCommandCenter",
     "onCommand:quantapool.addGoogleAccount",
     "onCommand:quantapool.rotateActiveAccount",
+    "onCommand:quantapool.startGateway",
+    "onCommand:quantapool.stopGateway",
     "onUri"
   ],
   "main": "./dist/extension.js",
@@ -51,6 +53,14 @@
       {
         "command": "quantapool.rotateActiveAccount",
         "title": "QuantaPool: Rotate Active Account"
+      },
+      {
+        "command": "quantapool.startGateway",
+        "title": "QuantaPool: Start Local OpenAI Gateway"
+      },
+      {
+        "command": "quantapool.stopGateway",
+        "title": "QuantaPool: Stop Local OpenAI Gateway"
       }
     ],
     "configuration": {
@@ -78,6 +88,13 @@
           "default": 300,
           "minimum": 30,
           "description": "Seconds to cool down an account after an HTTP 429 rate limit response."
+        },
+        "quantapool.gatewayPort": {
+          "type": "number",
+          "default": 8787,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Local loopback port (127.0.0.1) for the OpenAI-compatible QuantaPool gateway server."
         }
       }
     }

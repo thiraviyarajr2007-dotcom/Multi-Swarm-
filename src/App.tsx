@@ -1,13 +1,20 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { PanelLeft, PanelLeftClose, ShieldCheck } from 'lucide-react';
 import { SuperViewId, useSuperAgentStore } from './store/superAgentStore';
 import { AccountsLeftRail } from './components/claude/AccountsLeftRail';
 import { BuildView } from './components/claude/BuildView';
-import { AccountsPowerView } from './components/claude/AccountsPowerView';
-import { SkillsPluginsView } from './components/claude/SkillsPluginsView';
-import { SafetySpeedView } from './components/claude/SafetySpeedView';
 import { CompactAntigravityPanel } from './components/claude/CompactAntigravityPanel';
 import { AddGoogleAccountModal } from './components/claude/AddGoogleAccountModal';
+
+const AccountsPowerView = lazy(() =>
+  import('./components/claude/AccountsPowerView').then((m) => ({ default: m.AccountsPowerView }))
+);
+const SkillsPluginsView = lazy(() =>
+  import('./components/claude/SkillsPluginsView').then((m) => ({ default: m.SkillsPluginsView }))
+);
+const SafetySpeedView = lazy(() =>
+  import('./components/claude/SafetySpeedView').then((m) => ({ default: m.SafetySpeedView }))
+);
 import { computeRealPoolSummary } from './engine/quotaMath';
 import {
   ANTIGRAVITY_LOCAL_CALLBACK,
@@ -157,6 +164,7 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   data-testid={tab.testId}
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => s.setActiveView(tab.id)}
                   className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
@@ -200,6 +208,7 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 data-testid={tab.mobileTestId}
+                aria-current={active ? 'page' : undefined}
                 onClick={() => s.setActiveView(tab.id)}
                 className={`rounded-lg px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   active ? 'bg-[#1C1C1C] text-[#F5F5F5]' : 'text-[#A1A1AA]'
@@ -254,8 +263,19 @@ export default function App() {
               isScouting={s.isScouting}
               swarmPreset={s.swarmPreset}
               multiAiBestAnswer={s.multiAiBestAnswer}
+              attachedFiles={s.attachedFiles}
+              attachedSymbolMap={s.attachedSymbolMap}
+              attachedSecretsHidden={s.attachedSecretsHidden}
+              attachedSkippedCount={s.attachedSkippedCount}
+              retryingLaneId={s.retryingLaneId}
+              onAttachFiles={s.attachProjectFiles}
+              onRemoveAttachedFile={s.removeAttachedFile}
+              onClearAttachedFiles={s.clearAttachedFiles}
               onSelectSession={s.setActiveSessionId}
               onStartBuild={(p) => void s.startRealBuild(p)}
+              onStartFollowUp={(id, ins) => void s.startFollowUpBuild(id, ins)}
+              onStopBuild={s.stopActiveBuild}
+              onRetryLane={(sid, lid) => void s.retrySessionLane(sid, lid)}
               onConnectBuiltInGemini={s.connectBuiltInServerGemini}
               onOpenAddAccount={() => s.setOnboardingOpen(true)}
               onToggleAutoScout={s.setAutoScoutWeb}
@@ -264,60 +284,85 @@ export default function App() {
               onUndo={s.undoSession}
               onClearHistory={s.clearSessions}
             />
-          ) : s.activeView === 'accounts' ? (
-            <AccountsPowerView
-              accounts={s.accounts}
-              nowMs={s.nowMs}
-              autoSwitchThresholdPct={s.autoSwitchThresholdPct}
-              serverGeminiConfigured={s.serverGeminiConfigured}
-              onOpenAdd={() => s.setOnboardingOpen(true)}
-              onOpenAddProvider={s.openAddModalWithProvider}
-              onConnectBuiltInGemini={s.connectBuiltInServerGemini}
-              onRefreshAccount={s.refreshAccountCredits}
-              onToggleEnabled={s.toggleAccountEnabled}
-              onClearCooldown={s.clearAccountCooldown}
-              onRemoveAccount={s.removeAccount}
-            />
-          ) : s.activeView === 'skills' ? (
-            <SkillsPluginsView
-              accounts={s.accounts}
-              swarmPreset={s.swarmPreset}
-              roleOverrides={s.roleOverrides}
-              skills={s.skills}
-              plugins={s.plugins}
-              serverGeminiConfigured={s.serverGeminiConfigured}
-              isScouting={s.isScouting}
-              onSetSwarmPreset={s.setSwarmPreset}
-              onSetRoleOverride={s.setRoleOverride}
-              onClearRoleOverrides={s.clearRoleOverrides}
-              onRunLiveScout={s.runLiveSkillScout}
-              onImportUrl={s.importSkillUrl}
-              onToggleSkillPin={s.toggleSkillPin}
-              onToggleSkillEnabled={s.toggleSkillEnabled}
-              onAddSkill={s.addCustomSkill}
-              onRemoveSkill={s.removeCustomSkill}
-              onTogglePlugin={s.togglePlugin}
-            />
           ) : (
-            <SafetySpeedView
-              privacyShield={s.privacyShield}
-              askBeforeCommands={s.askBeforeCommands}
-              autoSwitchThresholdPct={s.autoSwitchThresholdPct}
-              hyperSpeedMode={s.hyperSpeedMode}
-              googleOAuthClientId={s.googleOAuthClientId}
-              appUrl={s.appUrl}
-              pendingActions={s.pendingActions}
-              sessions={s.sessions}
-              onSetPrivacyShield={s.setPrivacyShield}
-              onSetAskBeforeCommands={s.setAskBeforeCommands}
-              onSetAutoSwitchThreshold={s.setAutoSwitchThresholdPct}
-              onSetHyperSpeedMode={s.setHyperSpeedMode}
-              onSetGoogleOAuthClientId={s.setGoogleOAuthClientId}
-              onResolveAction={s.resolveSafeAction}
-              onUndoSession={s.undoSession}
-              onRunSelfTest={s.runSelfTestDiagnostics}
-              onClearAllData={s.clearAllLocalData}
-            />
+            <Suspense
+              fallback={
+                <div
+                  className="mx-auto max-w-5xl min-h-[420px] rounded-2xl border border-[#262626] bg-[#141414]/60 p-6 flex items-center justify-center"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="text-xs text-[#A1A1AA]">Loading view…</span>
+                </div>
+              }
+            >
+              {s.activeView === 'accounts' ? (
+                <AccountsPowerView
+                  accounts={s.accounts}
+                  nowMs={s.nowMs}
+                  autoSwitchThresholdPct={s.autoSwitchThresholdPct}
+                  serverGeminiConfigured={s.serverGeminiConfigured}
+                  onOpenAdd={() => s.setOnboardingOpen(true)}
+                  onOpenAddProvider={s.openAddModalWithProvider}
+                  onConnectBuiltInGemini={s.connectBuiltInServerGemini}
+                  onRefreshAccount={s.refreshAccountCredits}
+                  onToggleEnabled={s.toggleAccountEnabled}
+                  onClearCooldown={s.clearAccountCooldown}
+                  onRemoveAccount={s.removeAccount}
+                  gatewayKeys={s.gatewayKeys}
+                  gatewayEndpoint={s.gatewayEndpoint}
+                  gatewayStatus={s.gatewayStatus}
+                  onCreateGatewayKey={s.createGatewayKeyAction}
+                  onToggleGatewayKeyPause={s.toggleGatewayKeyPause}
+                  onRotateGatewayKey={s.rotateGatewayKeyAction}
+                  onRevokeGatewayKey={s.revokeGatewayKeyAction}
+                  onDeleteGatewayKey={s.deleteGatewayKeyAction}
+                  onSetGatewayEndpoint={s.setGatewayEndpoint}
+                  onCheckLocalGateway={s.checkLocalGatewayHealth}
+                />
+              ) : s.activeView === 'skills' ? (
+                <SkillsPluginsView
+                  accounts={s.accounts}
+                  swarmPreset={s.swarmPreset}
+                  layerOverrides={s.layerOverrides}
+                  autoSwitchThresholdPct={s.autoSwitchThresholdPct}
+                  skills={s.skills}
+                  plugins={s.plugins}
+                  serverGeminiConfigured={s.serverGeminiConfigured}
+                  isScouting={s.isScouting}
+                  onSetSwarmPreset={s.setSwarmPreset}
+                  onSetLayerOverride={s.setLayerOverride}
+                  onAutoAssignLayers={s.autoAssignBestLayers}
+                  onRunLiveScout={s.runLiveSkillScout}
+                  onImportUrl={s.importSkillUrl}
+                  onToggleSkillPin={s.toggleSkillPin}
+                  onToggleSkillEnabled={s.toggleSkillEnabled}
+                  onAddSkill={s.addCustomSkill}
+                  onRemoveSkill={s.removeCustomSkill}
+                  onTogglePlugin={s.togglePlugin}
+                />
+              ) : (
+                <SafetySpeedView
+                  privacyShield={s.privacyShield}
+                  askBeforeCommands={s.askBeforeCommands}
+                  autoSwitchThresholdPct={s.autoSwitchThresholdPct}
+                  hyperSpeedMode={s.hyperSpeedMode}
+                  googleOAuthClientId={s.googleOAuthClientId}
+                  appUrl={s.appUrl}
+                  pendingActions={s.pendingActions}
+                  sessions={s.sessions}
+                  onSetPrivacyShield={s.setPrivacyShield}
+                  onSetAskBeforeCommands={s.setAskBeforeCommands}
+                  onSetAutoSwitchThreshold={s.setAutoSwitchThresholdPct}
+                  onSetHyperSpeedMode={s.setHyperSpeedMode}
+                  onSetGoogleOAuthClientId={s.setGoogleOAuthClientId}
+                  onResolveAction={s.resolveSafeAction}
+                  onUndoSession={s.undoSession}
+                  onRunSelfTest={s.runSelfTestDiagnostics}
+                  onClearAllData={s.clearAllLocalData}
+                />
+              )}
+            </Suspense>
           )}
         </main>
       </div>

@@ -1,13 +1,7 @@
-import { useMemo, useState } from 'react';
-import {
-  Bar,
-  BarChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
+import { Suspense, lazy, useMemo, useState } from 'react';
 import { Pause, Play, Plus, RefreshCw, Server, Trash2 } from 'lucide-react';
+
+const QuotaCharts = lazy(() => import('./QuotaCharts'));
 import {
   ConnectedAccount,
   ProviderGroupId,
@@ -17,6 +11,13 @@ import {
   formatFriendlyCountdown,
 } from '../../engine/quotaMath';
 import { PROVIDER_CONSOLE_CATALOG } from '../../auth/providerVerifier';
+import { ApiKeyGatewaySection } from './ApiKeyGatewaySection';
+import {
+  CreateGatewayKeyInput,
+  CreatedGatewayKeyResult,
+  GatewayKeyRecord,
+} from '../../../gateway/keyManager';
+import { GatewayHealthStatus } from '../../store/superAgentStore';
 
 interface AccountsPowerViewProps {
   accounts: ConnectedAccount[];
@@ -30,6 +31,16 @@ interface AccountsPowerViewProps {
   onToggleEnabled: (id: string) => void;
   onClearCooldown: (id: string) => void;
   onRemoveAccount: (id: string) => void;
+  gatewayKeys: GatewayKeyRecord[];
+  gatewayEndpoint: string;
+  gatewayStatus: GatewayHealthStatus;
+  onCreateGatewayKey: (input: CreateGatewayKeyInput) => Promise<CreatedGatewayKeyResult>;
+  onToggleGatewayKeyPause: (id: string) => void;
+  onRotateGatewayKey: (id: string) => Promise<{ newRecord: GatewayKeyRecord; plaintextKey: string } | null>;
+  onRevokeGatewayKey: (id: string) => void;
+  onDeleteGatewayKey: (id: string) => void;
+  onSetGatewayEndpoint: (url: string) => void;
+  onCheckLocalGateway: () => Promise<void>;
 }
 
 export function AccountsPowerView({
@@ -44,6 +55,16 @@ export function AccountsPowerView({
   onToggleEnabled,
   onClearCooldown,
   onRemoveAccount,
+  gatewayKeys,
+  gatewayEndpoint,
+  gatewayStatus,
+  onCreateGatewayKey,
+  onToggleGatewayKeyPause,
+  onRotateGatewayKey,
+  onRevokeGatewayKey,
+  onDeleteGatewayKey,
+  onSetGatewayEndpoint,
+  onCheckLocalGateway,
 }: AccountsPowerViewProps) {
   const [filter, setFilter] = useState<'all' | 'google' | 'groq' | 'other'>('all');
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
@@ -147,21 +168,21 @@ export function AccountsPowerView({
 
         <div className="flex flex-wrap items-center gap-5 shrink-0 border-t md:border-t-0 md:border-l border-[#262626] pt-4 md:pt-0 md:pl-6">
           <div>
-            <p className="text-[11px] text-[#71717A]">Calls Logged</p>
+            <p className="text-[11px] text-[#9A9AA3]">Calls Logged</p>
             <p className="text-lg font-semibold text-[#F5F5F5] tabular-nums">{summary.totalRequestsLogged}</p>
           </div>
           <div>
-            <p className="text-[11px] text-[#71717A]">Tokens Used</p>
+            <p className="text-[11px] text-[#9A9AA3]">Tokens Used</p>
             <p className="text-lg font-semibold text-[#F5F5F5] tabular-nums">{summary.totalTokensLogged}</p>
           </div>
           <div>
-            <p className="text-[11px] text-[#71717A]">Credits Left</p>
+            <p className="text-[11px] text-[#9A9AA3]">Credits Left</p>
             <p className="text-lg font-semibold text-[#10B981] tabular-nums">
               {totalCreditsUsd !== null ? `$${totalCreditsUsd.toFixed(2)}` : '—'}
             </p>
           </div>
           <div>
-            <p className="text-[11px] text-[#71717A]">Avg Response</p>
+            <p className="text-[11px] text-[#9A9AA3]">Avg Response</p>
             <p className="text-lg font-semibold text-[#F5F5F5] tabular-nums">
               {summary.avgLatencyMs !== null ? `${summary.avgLatencyMs}ms` : '—'}
             </p>
@@ -219,25 +240,13 @@ export function AccountsPowerView({
                   : 'Total completed calls recorded across your connected providers.'}
               </p>
             </div>
-            <div className="h-[180px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
-                  <XAxis dataKey="label" stroke="#71717A" fontSize={11} tickLine={false} axisLine={false} />
-                  <YAxis allowDecimals={false} stroke="#71717A" fontSize={11} tickLine={false} axisLine={false} />
-                  <Tooltip
-                    cursor={{ fill: '#1C1C1C' }}
-                    contentStyle={{
-                      backgroundColor: '#141414',
-                      border: '1px solid #262626',
-                      borderRadius: '10px',
-                      color: '#F5F5F5',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Bar dataKey="requests" name="Calls" fill="#D97757" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+            <Suspense
+              fallback={
+                <div className="h-[180px] w-full rounded-xl border border-[#262626] bg-[#0F0F0F]" aria-busy="true" />
+              }
+            >
+              <QuotaCharts chartData={chartData} />
+            </Suspense>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -409,6 +418,21 @@ export function AccountsPowerView({
           </div>
         </>
       )}
+
+      <ApiKeyGatewaySection
+        accounts={accounts}
+        autoSwitchThresholdPct={autoSwitchThresholdPct}
+        gatewayKeys={gatewayKeys}
+        gatewayEndpoint={gatewayEndpoint}
+        gatewayStatus={gatewayStatus}
+        onCreateKey={onCreateGatewayKey}
+        onTogglePause={onToggleGatewayKeyPause}
+        onRotateKey={onRotateGatewayKey}
+        onRevokeKey={onRevokeGatewayKey}
+        onDeleteKey={onDeleteGatewayKey}
+        onSetEndpoint={onSetGatewayEndpoint}
+        onCheckHealth={onCheckLocalGateway}
+      />
     </div>
   );
 }
