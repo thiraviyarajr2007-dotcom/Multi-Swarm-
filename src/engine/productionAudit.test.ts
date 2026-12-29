@@ -47,6 +47,20 @@ import {
 import { dispatchSwarmRoles } from './roleDispatcher.ts';
 import { runSpeculativeRace, scoreCandidateOutput } from './speculativeRacer.ts';
 import { executeFourWaveSwarm } from './waveOrchestrator.ts';
+import {
+  ANTIGRAVITY_LOCAL_CALLBACK,
+  ANTIGRAVITY_URI_CALLBACK,
+  buildGoogleOAuthUrl,
+  buildOpenRouterOAuthUrl,
+  consumePendingPkceSession,
+  generatePkcePair,
+  getWebOAuthCallbackUrl,
+  registerPendingPkceSession,
+} from '../auth/oauthRedirectManager.ts';
+import {
+  countModelsFromPayload,
+  extractCreditsFromPayload,
+} from '../auth/providerVerifier.ts';
 
 function makeTestAccount(overrides: Partial<ConnectedAccount> & { id: string; name: string }): ConnectedAccount {
   return {
@@ -868,4 +882,223 @@ test('Wave Engine 6: 15-lane concurrent fan-out with Best-of-N Wave 1 race', asy
   assert.equal(w2Count, 15);
   assert.ok(maxObservedConcurrency >= 10, `Expected high true parallelism, observed ${maxObservedConcurrency}`);
   assert.ok(result.speedupMultiplier >= 2, `Expected strong parallel speedup on 15 lanes, got ${result.speedupMultiplier}x`);
+});
+
+// ============================================================
+// PHASE D — OAUTH PKCE, VERIFIER, PRESETS, OVERRIDES & EXTENSION
+// ============================================================
+
+test('Phase D.1: OAuth PKCE S256 generation, Account Chooser URLs & single-use CSRF consumption', async () => {
+  const pkce = await generatePkcePair();
+  assert.equal(pkce.method, 'S256');
+  assert.ok(pkce.codeVerifier.length >= 43);
+  assert.ok(pkce.codeChallenge.length >= 43);
+  assert.notEqual(pkce.codeVerifier, pkce.codeChallenge);
+
+  const googleUrl = new URL(
+    buildGoogleOAuthUrl({
+      clientId: '123456.apps.googleusercontent.com',
+      redirectUri: 'https://example.com/auth/callback',
+      codeChallenge: pkce.codeChallenge,
+      state: 'state-google-1',
+    })
+  );
+  assert.equal(googleUrl.searchParams.get('prompt'), 'select_account consent');
+  assert.equal(googleUrl.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(googleUrl.searchParams.get('access_type'), 'offline');
+  assert.equal(googleUrl.searchParams.get('state'), 'state-google-1');
+
+  const orUrl = new URL(
+    buildOpenRouterOAuthUrl({
+      callbackUrl: 'https://example.com/auth/callback',
+      codeChallenge: pkce.codeChallenge,
+      state: 'state-or-1',
+    })
+  );
+  assert.equal(orUrl.searchParams.get('code_challenge_method'), 'S256');
+  const cbUrl = new URL(orUrl.searchParams.get('callback_url') || '');
+  assert.equal(cbUrl.searchParams.get('state'), 'state-or-1');
+  assert.equal(cbUrl.searchParams.get('provider'), 'openrouter');
+
+  registerPendingPkceSession('csrf-once', {
+    provider: 'google',
+    codeVerifier: pkce.codeVerifier,
+    redirectUri: 'https://example.com/auth/callback',
+  });
+  const first = consumePendingPkceSession('csrf-once');
+  const second = consumePendingPkceSession('csrf-once');
+  assert.equal(first?.provider, 'google');
+  assert.equal(second, null);
+
+  assert.equal(ANTIGRAVITY_LOCAL_CALLBACK, 'http://127.0.0.1:54321/auth/callback');
+  assert.equal(ANTIGRAVITY_URI_CALLBACK, 'vscode://quantapool.quantapool-orchestrator/auth-callback');
+});
+
+test('Phase D.2: Provider verifier extracts real OpenRouter credits & model counts cleanly', () => {
+  const orCredits = extractCreditsFromPayload('openrouter', {
+    data: { limit: 25, usage: 7.5, limit_remaining: 17.5 },
+  });
+  assert.deepEqual(orCredits, { remaining: 17.5, limit: 25, usage: 7.5 });
+
+  const orDerived = extractCreditsFromPayload('openrouter', {
+    data: { limit: 10, usage: 3.25 },
+  });
+  assert.deepEqual(orDerived, { remaining: 6.75, limit: 10, usage: 3.25 });
+
+  const groqIgnored = extractCreditsFromPayload('groq', {
+    data: { limit: 25, usage: 5 },
+  });
+  assert.deepEqual(groqIgnored, { remaining: null, limit: null, usage: null });
+
+  assert.equal(countModelsFromPayload({ data: [{ id: 'a' }, { id: 'b' }] }), 2);
+  assert.equal(countModelsFromPayload({ models: [{ name: 'gemini' }] }), 1);
+  assert.equal(countModelsFromPayload({ ok: true }), null);
+});
+
+test('Phase D.3: max-free preset favors free-tier builders & roleOverrides safely skips cooling/near-limit accounts', () => {
+  const now = 20_000_000;
+  const freeGoogle = makeTestAccount({
+    id: 'free-google',
+    name: 'Google Free',
+    group: 'google',
+    groupLabel: 'Google',
+    model: 'gemini-helium',
+  });
+  const freeGroq = makeTestAccount({
+    id: 'free-groq',
+    name: 'Groq Free',
+    group: 'groq',
+    groupLabel: 'Groq',
+    model: 'llama-3.3-70b-versatile',
+  });
+  const paidAnthropic = makeTestAccount({
+    id: 'paid-anth',
+    name: 'Claude Paid',
+    group: 'anthropic',
+    groupLabel: 'Anthropic',
+    model: 'claude-sonnet-4',
+  });
+  const coolingOverride = makeTestAccount({
+    id: 'cool-ds',
+    name: 'DeepSeek Cooling',
+    group: 'deepseek',
+    groupLabel: 'DeepSeek',
+    model: 'deepseek-r1',
+    cooldownUntil: now + 60_000,
+  });
+
+  const maxFree = dispatchSwarmRoles({
+    accounts: [paidAnthropic, freeGoogle, freeGroq],
+    preset: 'max-free',
+    desiredBuilderLanes: 4,
+    nowMs: now,
+  });
+  assert.ok(maxFree.builders.every((b) => b.group === 'google' || b.group === 'groq'));
+  assert.equal(maxFree.auditor?.id, 'paid-anth');
+  assert.equal(maxFree.distinctAuditorProvider, true);
+
+  const manual = dispatchSwarmRoles({
+    accounts: [paidAnthropic, freeGoogle, freeGroq, coolingOverride],
+    preset: 'balanced',
+    desiredBuilderLanes: 3,
+    roleOverrides: {
+      designer: 'free-groq',
+      auditor: 'cool-ds', // cooling -> must fall back safely
+    },
+    nowMs: now,
+  });
+  assert.equal(manual.designer?.id, 'free-groq');
+  assert.notEqual(manual.auditor?.id, 'cool-ds');
+  assert.ok(manual.auditor !== null);
+});
+
+test('Phase D.4: Extension loopback OAuth callback server binds strictly to 127.0.0.1:54321 & defaults to 85%', () => {
+  const pkg = JSON.parse(fs.readFileSync('extension/package.json', 'utf8')) as {
+    contributes?: {
+      configuration?: {
+        properties?: Record<string, { default?: unknown }>;
+      };
+    };
+  };
+  assert.equal(pkg.contributes?.configuration?.properties?.['quantapool.safetySwitchThresholdPct']?.default, 85);
+  assert.equal(pkg.contributes?.configuration?.properties?.['quantapool.googleOAuthClientId']?.default, '');
+
+  const extSrc = fs.readFileSync('extension/src/extension.ts', 'utf8');
+  assert.ok(extSrc.includes("const LOCAL_OAUTH_HOST = '127.0.0.1'"));
+  assert.ok(extSrc.includes('const LOCAL_OAUTH_PORT = 54321'));
+  assert.ok(extSrc.includes("uri.path === '/auth-callback'"));
+  assert.ok(extSrc.includes('timingSafeEqual'));
+  assert.ok(!extSrc.includes("listen(LOCAL_OAUTH_PORT, '0.0.0.0')"));
+});
+
+test('Phase E.1: Dynamic HTTPS OAuth callback adapts to window.location.origin & QA hooks exist', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'https://quantapool-public.run.app' },
+    };
+    assert.equal(
+      getWebOAuthCallbackUrl('https://stale-old-origin.example.com'),
+      'https://quantapool-public.run.app/auth/callback'
+    );
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+
+  const requiredIds = [
+    'nav-build',
+    'nav-accounts',
+    'nav-team-skills',
+    'nav-safety-setup',
+    'toggle-layout-mode',
+    'prompt-input',
+    'prompt-submit',
+    'mode-selector',
+    'verify-account-btn',
+    'preset-max-free',
+    'preset-hyper-swarm',
+    'preset-best-of-n',
+    'skill-upload',
+    'toggle-privacy-shield',
+    'run-self-test',
+  ];
+  const combinedUi = [
+    'src/App.tsx',
+    'src/components/claude/BuildView.tsx',
+    'src/components/claude/AccountsPowerView.tsx',
+    'src/components/claude/AddGoogleAccountModal.tsx',
+    'src/components/claude/SkillsPluginsView.tsx',
+    'src/components/claude/SafetySpeedView.tsx',
+  ]
+    .map((f) => fs.readFileSync(f, 'utf8'))
+    .join('\n');
+
+  for (const id of requiredIds) {
+    assert.ok(
+      combinedUi.includes(`"${id}"`) || combinedUi.includes(`'${id}'`),
+      `Missing required data-testid: ${id}`
+    );
+  }
+  assert.ok(combinedUi.includes('connect-${prov.group}'));
+  assert.ok(combinedUi.includes('plugin-switch-${plg.id}'));
+  assert.ok(fs.readFileSync('src/diagnostics/swarmDiagnostics.ts', 'utf8').includes('__SWARM_DIAGNOSTICS__'));
+});
+
+test('Phase F.1: Privacy Shield masks QA report test secrets & /auth/callback handles probe/error safely', () => {
+  const sample = 'OPENAI_API_KEY=sk-test1234567890abcdef and JWT=eyJhbGciOiJIUzI1NiJ9.test.sig';
+  const scan = runDlpFirewall(sample, true);
+  assert.ok(scan.totalRedacted >= 2, `Expected >=2 redacted values, got ${scan.totalRedacted}`);
+  assert.ok(!scan.sanitizedText.includes('sk-test1234567890abcdef'), 'API key must be masked');
+  assert.ok(!scan.sanitizedText.includes('eyJhbGciOiJIUzI1NiJ9.test.sig'), 'JWT must be masked');
+  assert.equal(restoreRedactedValues(scan.sanitizedText, scan.tokenMap), sample);
+
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.ok(serverSrc.includes('isBareProbe'));
+  assert.ok(serverSrc.includes('Return to QuantaPool'));
+  assert.ok(serverSrc.includes('validGoogleClientId'));
+  assert.ok(fs.existsSync('scripts/verify-deployment.mjs'));
 });

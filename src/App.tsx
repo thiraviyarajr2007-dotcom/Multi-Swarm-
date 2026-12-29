@@ -8,12 +8,22 @@ import { SkillsPluginsView } from './components/claude/SkillsPluginsView';
 import { SafetySpeedView } from './components/claude/SafetySpeedView';
 import { CompactAntigravityPanel } from './components/claude/CompactAntigravityPanel';
 import { AddGoogleAccountModal } from './components/claude/AddGoogleAccountModal';
+import { computeRealPoolSummary } from './engine/quotaMath';
+import {
+  ANTIGRAVITY_LOCAL_CALLBACK,
+  ANTIGRAVITY_URI_CALLBACK,
+  getWebOAuthCallbackUrl,
+} from './auth/oauthRedirectManager';
+import {
+  isWebCryptoVaultSupported,
+  registerSwarmDiagnostics,
+} from './diagnostics/swarmDiagnostics';
 
-const TABS: Array<{ id: SuperViewId; label: string }> = [
-  { id: 'build', label: 'Build' },
-  { id: 'accounts', label: 'Accounts & Power' },
-  { id: 'skills', label: 'Skills & Plugins' },
-  { id: 'safety', label: 'Safety & Speed' },
+const TABS: Array<{ id: SuperViewId; label: string; testId: string; mobileTestId: string }> = [
+  { id: 'build', label: 'Build', testId: 'nav-build', mobileTestId: 'nav-mobile-build' },
+  { id: 'accounts', label: 'Accounts & Power', testId: 'nav-accounts', mobileTestId: 'nav-mobile-accounts' },
+  { id: 'skills', label: 'Team & Skills', testId: 'nav-team-skills', mobileTestId: 'nav-mobile-team-skills' },
+  { id: 'safety', label: 'Safety & Setup', testId: 'nav-safety-setup', mobileTestId: 'nav-mobile-safety-setup' },
 ];
 
 export default function App() {
@@ -41,6 +51,75 @@ export default function App() {
     const id = window.setTimeout(() => s.showToast(null), 3800);
     return () => window.clearTimeout(id);
   }, [s.toast, s.showToast]);
+
+  // Expose strictly read-only, secret-free runtime diagnostics for external browser QA
+  useEffect(() => {
+    registerSwarmDiagnostics(() => {
+      const state = useSuperAgentStore.getState();
+      const summary = computeRealPoolSummary(state.accounts, Date.now(), state.autoSwitchThresholdPct);
+      const latest = state.sessions[0] ?? null;
+      const creditsList = state.accounts
+        .map((a) => a.creditsRemainingUsd)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      const totalCreditsRemainingUsd =
+        creditsList.length > 0 ? Math.round(creditsList.reduce((acc, v) => acc + v, 0) * 100) / 100 : null;
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const lastError =
+        latest?.errorMessage ||
+        state.accounts.find((a) => a.lastError)?.lastError ||
+        null;
+
+      return {
+        app: 'QuantaPool',
+        timestamp: Date.now(),
+        origin,
+        isHttps: origin.startsWith('https://'),
+        webOAuthCallbackUrl: getWebOAuthCallbackUrl(state.appUrl || undefined),
+        antigravityUriCallback: ANTIGRAVITY_URI_CALLBACK,
+        antigravityLocalCallback: ANTIGRAVITY_LOCAL_CALLBACK,
+        activeView: state.activeView,
+        layoutMode: state.layoutMode,
+        connectedAccountCount: state.accounts.length,
+        readyAccountCount: summary.readyCount,
+        providersConnected: Array.from(new Set(state.accounts.map((a) => a.group))),
+        vaultEncryption: {
+          supported: isWebCryptoVaultSupported(),
+          algorithm: 'AES-GCM-256',
+          storageBackend: 'localStorage+WebCrypto',
+        },
+        activePreset: state.swarmPreset,
+        multiAiBestAnswer: state.multiAiBestAnswer,
+        privacyShield: state.privacyShield,
+        askBeforeCommands: state.askBeforeCommands,
+        autoSwitchThresholdPct: state.autoSwitchThresholdPct,
+        roleOverridesCount: Object.keys(state.roleOverrides).length,
+        skillsCount: state.skills.length,
+        activeSkillsCount: state.skills.filter((k) => k.enabled).length,
+        enabledPluginsCount: state.plugins.filter((p) => p.enabled).length,
+        serverHealthChecked: state.serverHealthChecked,
+        serverGeminiConfigured: state.serverGeminiConfigured,
+        serverGoogleClientIdConfigured: state.serverGoogleClientIdConfigured,
+        googleClientIdConfigured: Boolean(state.googleOAuthClientId.trim()),
+        sessionCount: state.sessions.length,
+        lastBuild: latest
+          ? {
+              id: latest.id,
+              phase: latest.phase,
+              preset: latest.preset,
+              totalWallMs: latest.totalWallMs,
+              speedupMultiplier: latest.speedupMultiplier,
+              totalTokens: latest.totalTokens,
+              distinctAuditorProvider: latest.distinctAuditorProvider,
+              healedCount: latest.healedCount,
+              errorMessage: latest.errorMessage ?? null,
+            }
+          : null,
+        lastAvgLatencyMs: summary.avgLatencyMs,
+        lastError,
+        totalCreditsRemainingUsd,
+      };
+    });
+  }, []);
 
   return (
     <div className="min-h-screen bg-[#0A0A0A] text-[#F5F5F5] flex flex-col">
@@ -77,6 +156,7 @@ export default function App() {
                 <button
                   key={tab.id}
                   type="button"
+                  data-testid={tab.testId}
                   onClick={() => s.setActiveView(tab.id)}
                   className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
@@ -91,12 +171,16 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            <span className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-[#262626] bg-[#141414] px-2.5 py-1 text-[11px] text-[#10B981] whitespace-nowrap">
+            <span
+              data-testid="privacy-shield-badge"
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-[#262626] bg-[#141414] px-2.5 py-1 text-[11px] text-[#10B981] whitespace-nowrap"
+            >
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
               {s.privacyShield ? 'Privacy Shield: On' : 'Shield Off'}
             </span>
             <button
               type="button"
+              data-testid="toggle-layout-mode"
               onClick={() => s.setLayoutMode(s.layoutMode === 'full' ? 'sidebar' : 'full')}
               aria-label={s.layoutMode === 'full' ? 'Switch to sidebar mode' : 'Expand full workspace'}
               title={s.layoutMode === 'full' ? 'Compact Sidebar Mode' : 'Full Workspace Mode'}
@@ -115,6 +199,7 @@ export default function App() {
               <button
                 key={tab.id}
                 type="button"
+                data-testid={tab.mobileTestId}
                 onClick={() => s.setActiveView(tab.id)}
                 className={`rounded-lg px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   active ? 'bg-[#1C1C1C] text-[#F5F5F5]' : 'text-[#A1A1AA]'
@@ -186,17 +271,25 @@ export default function App() {
               autoSwitchThresholdPct={s.autoSwitchThresholdPct}
               serverGeminiConfigured={s.serverGeminiConfigured}
               onOpenAdd={() => s.setOnboardingOpen(true)}
+              onOpenAddProvider={s.openAddModalWithProvider}
               onConnectBuiltInGemini={s.connectBuiltInServerGemini}
+              onRefreshAccount={s.refreshAccountCredits}
               onToggleEnabled={s.toggleAccountEnabled}
               onClearCooldown={s.clearAccountCooldown}
               onRemoveAccount={s.removeAccount}
             />
           ) : s.activeView === 'skills' ? (
             <SkillsPluginsView
+              accounts={s.accounts}
+              swarmPreset={s.swarmPreset}
+              roleOverrides={s.roleOverrides}
               skills={s.skills}
               plugins={s.plugins}
               serverGeminiConfigured={s.serverGeminiConfigured}
               isScouting={s.isScouting}
+              onSetSwarmPreset={s.setSwarmPreset}
+              onSetRoleOverride={s.setRoleOverride}
+              onClearRoleOverrides={s.clearRoleOverrides}
               onRunLiveScout={s.runLiveSkillScout}
               onImportUrl={s.importSkillUrl}
               onToggleSkillPin={s.toggleSkillPin}
@@ -211,12 +304,15 @@ export default function App() {
               askBeforeCommands={s.askBeforeCommands}
               autoSwitchThresholdPct={s.autoSwitchThresholdPct}
               hyperSpeedMode={s.hyperSpeedMode}
+              googleOAuthClientId={s.googleOAuthClientId}
+              appUrl={s.appUrl}
               pendingActions={s.pendingActions}
               sessions={s.sessions}
               onSetPrivacyShield={s.setPrivacyShield}
               onSetAskBeforeCommands={s.setAskBeforeCommands}
               onSetAutoSwitchThreshold={s.setAutoSwitchThresholdPct}
               onSetHyperSpeedMode={s.setHyperSpeedMode}
+              onSetGoogleOAuthClientId={s.setGoogleOAuthClientId}
               onResolveAction={s.resolveSafeAction}
               onUndoSession={s.undoSession}
               onRunSelfTest={s.runSelfTestDiagnostics}
@@ -228,7 +324,11 @@ export default function App() {
 
       <AddGoogleAccountModal
         open={s.onboardingOpen}
+        initialGroup={s.onboardingProviderGroup}
         existingCount={s.accounts.length}
+        googleOAuthClientId={s.googleOAuthClientId}
+        appUrl={s.appUrl}
+        onOpenSetup={() => s.setActiveView('safety')}
         onClose={() => s.setOnboardingOpen(false)}
         onAdd={s.addAccount}
       />

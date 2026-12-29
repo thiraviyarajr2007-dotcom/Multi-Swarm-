@@ -57,6 +57,13 @@ export interface ConnectedAccount {
   // Strictly real measured usage log (starts EMPTY [])
   usageEvents: UsageLogEvent[];
   rateLimitHeaders: RateLimitSnapshot | null;
+  authMode?: 'oauth-google' | 'oauth-openrouter' | 'api-key' | 'local-bridge' | 'server-gemini';
+  creditsRemainingUsd?: number | null;
+  creditsLimitUsd?: number | null;
+  creditsUsageUsd?: number | null;
+  creditsUpdatedAt?: number | null;
+  verifiedAt?: number | null;
+  availableModelCount?: number | null;
   createdAt: number;
 }
 

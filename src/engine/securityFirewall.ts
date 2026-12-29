@@ -24,7 +24,7 @@ const DLP_PATTERNS: DlpPatternDef[] = [
   {
     type: 'jwt',
     label: 'JWT Token',
-    regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b/g,
+    regex: /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{2,}\b/g,
   },
   {
     type: 'db-uri',
@@ -44,7 +44,7 @@ const DLP_PATTERNS: DlpPatternDef[] = [
   {
     type: 'env-secret',
     label: 'Secret Env Assignment',
-    regex: /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*["']?([^\s"'\n]{6,})["']?/g,
+    regex: /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|JWT|CREDENTIAL)[A-Z0-9_]*)\s*=\s*["']?([^\s"'\n]{6,})["']?/g,
   },
 ];
 

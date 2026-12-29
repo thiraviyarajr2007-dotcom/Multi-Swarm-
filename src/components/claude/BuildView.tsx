@@ -40,7 +40,7 @@ interface BuildViewProps {
   onClearHistory: () => void;
 }
 
-const PRESET_ORDER: SwarmExecutionPreset[] = ['max-speed', 'balanced', 'quality-race'];
+const PRESET_ORDER: SwarmExecutionPreset[] = ['max-free', 'balanced', 'quality-race'];
 
 export function BuildView({
   accountCount,
@@ -126,6 +126,7 @@ export function BuildView({
       >
         <textarea
           rows={2}
+          data-testid="prompt-input"
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder={
@@ -138,7 +139,7 @@ export function BuildView({
         />
 
         {error && (
-          <p role="alert" className="text-xs text-amber-400">
+          <p role="alert" data-testid="prompt-error" className="text-xs text-amber-400">
             {error}
           </p>
         )}
@@ -147,27 +148,31 @@ export function BuildView({
         <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-[#262626]">
           <div
             role="radiogroup"
+            data-testid="mode-selector"
             aria-label="Build speed mode"
-            className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[#262626] bg-[#0A0A0A] p-1"
+            className="grid w-full grid-cols-3 sm:inline-flex sm:w-auto items-center gap-1 rounded-xl border border-[#262626] bg-[#0A0A0A] p-1"
           >
             {PRESET_ORDER.map((preset) => {
               const meta = SWARM_PRESET_LABELS[preset];
               const active = swarmPreset === preset;
+              const modeTestId =
+                preset === 'max-free' ? 'mode-max-free' : preset === 'balanced' ? 'mode-hyper-swarm' : 'mode-best-of-n';
               return (
                 <button
                   key={preset}
                   type="button"
                   role="radio"
+                  data-testid={modeTestId}
                   aria-checked={active}
                   onClick={() => onSetSwarmPreset(preset)}
                   title={meta.description}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`inline-flex items-center justify-center gap-1 sm:gap-1.5 rounded-lg px-1.5 sm:px-2.5 py-1.5 sm:py-1 text-[10px] sm:text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                     active
                       ? 'bg-[#D97757] text-[#0A0A0A]'
                       : 'text-[#A1A1AA] hover:text-[#F5F5F5]'
                   }`}
                 >
-                  {preset === 'max-speed' ? (
+                  {preset === 'max-free' ? (
                     <Zap className="h-3 w-3" aria-hidden="true" />
                   ) : preset === 'balanced' ? (
                     <Layers className="h-3 w-3" aria-hidden="true" />
@@ -186,6 +191,7 @@ export function BuildView({
           <button
             type="button"
             role="switch"
+            data-testid="toggle-multi-ai-best-answer"
             aria-checked={multiAiBestAnswer || swarmPreset === 'quality-race'}
             onClick={() => onToggleMultiAiBestAnswer(!multiAiBestAnswer)}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
@@ -203,6 +209,7 @@ export function BuildView({
           <div className="flex items-center gap-3">
             <button
               type="button"
+              data-testid="toggle-web-research"
               onClick={() => onToggleAutoScout(!autoScoutWeb)}
               disabled={!serverGeminiConfigured}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition-colors cursor-pointer disabled:opacity-45 ${
@@ -223,6 +230,7 @@ export function BuildView({
             </span>
             <button
               type="submit"
+              data-testid="prompt-submit"
               disabled={Boolean(isRunning)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5F5F5] px-3.5 py-1.5 text-xs font-semibold text-[#0A0A0A] hover:bg-white disabled:opacity-50 transition-colors cursor-pointer"
             >
@@ -233,17 +241,45 @@ export function BuildView({
         </div>
       </form>
 
-      {/* Clean Empty State when Zero Accounts Connected */}
+      {/* Calm First-Time Setup Wizard when Zero Accounts Connected */}
       {accountCount === 0 && !session && (
-        <div className="rounded-2xl border border-[#262626] bg-[#141414] px-6 py-12 text-center space-y-4">
-          <h2 className="text-base font-semibold text-[#F5F5F5]">No accounts connected yet</h2>
-          <p className="mx-auto max-w-md text-xs leading-relaxed text-[#A1A1AA]">
-            QuantaPool starts completely clean with zero sample accounts or fake speed numbers. Connect one or more real provider accounts to unlock parallel lanes, auto-switching before limits, and independent 2nd-AI checks.
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+        <section className="rounded-2xl border border-[#262626] bg-[#141414] p-6 sm:p-8 space-y-6">
+          <div className="text-center space-y-2">
+            <h2 className="text-lg font-semibold text-[#F5F5F5]">Welcome to QuantaPool</h2>
+            <p className="mx-auto max-w-lg text-xs leading-relaxed text-[#A1A1AA]">
+              Zero sample accounts or fake usage stats — connect your first real account in seconds to run parallel builders and track live quotas.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="rounded-xl border border-[#262626] bg-[#0A0A0A] p-4 space-y-1.5">
+              <span className="text-[11px] font-semibold text-[#D97757]">Step 1</span>
+              <p className="text-xs font-semibold text-[#F5F5F5]">Connect an account</p>
+              <p className="text-[11px] text-[#71717A]">
+                Link Google, OpenRouter, Groq, OpenAI, Claude, or a local Ollama server.
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#262626] bg-[#0A0A0A] p-4 space-y-1.5">
+              <span className="text-[11px] font-semibold text-[#10B981]">Step 2</span>
+              <p className="text-xs font-semibold text-[#F5F5F5]">Pick a team preset</p>
+              <p className="text-[11px] text-[#71717A]">
+                Choose Max Free Power, Hyper-Swarm, or Best-of-N Ultra above.
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#262626] bg-[#0A0A0A] p-4 space-y-1.5">
+              <span className="text-[11px] font-semibold text-[#F5F5F5]">Step 3</span>
+              <p className="text-xs font-semibold text-[#F5F5F5]">Send one prompt</p>
+              <p className="text-[11px] text-[#71717A]">
+                Agents share one plan, build in parallel, and auto-switch at 85%.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
             {serverGeminiConfigured && (
               <button
                 type="button"
+                data-testid="wizard-connect-gemini"
                 onClick={onConnectBuiltInGemini}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#D97757] px-4 py-2 text-xs font-semibold text-[#0A0A0A] hover:bg-[#E28567] transition-colors cursor-pointer"
               >
@@ -253,6 +289,7 @@ export function BuildView({
             )}
             <button
               type="button"
+              data-testid="wizard-add-account"
               onClick={onOpenAddAccount}
               className="inline-flex items-center gap-2 rounded-xl border border-[#262626] bg-[#1C1C1C] px-4 py-2 text-xs font-medium text-[#F5F5F5] hover:border-[#3A3A3A] transition-colors cursor-pointer"
             >
@@ -260,7 +297,7 @@ export function BuildView({
               Add Provider Account
             </button>
           </div>
-        </div>
+        </section>
       )}
 
       {/* Ready Empty State when Accounts Connected but No Runs Yet */}

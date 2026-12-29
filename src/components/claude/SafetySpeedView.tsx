@@ -1,19 +1,27 @@
 import { useState } from 'react';
-import { Activity, CheckCircle2, RotateCcw, ShieldCheck, Trash2, XCircle, Zap } from 'lucide-react';
+import { Activity, Check, CheckCircle2, Copy, RotateCcw, ShieldCheck, Trash2, XCircle, Zap } from 'lucide-react';
 import { runDlpFirewall } from '../../engine/securityFirewall';
 import { BuildSession, HealthCheckItem, SafeActionPrompt } from '../../store/superAgentStore';
+import {
+  ANTIGRAVITY_LOCAL_CALLBACK,
+  ANTIGRAVITY_URI_CALLBACK,
+  getWebOAuthCallbackUrl,
+} from '../../auth/oauthRedirectManager';
 
 interface SafetySpeedViewProps {
   privacyShield: boolean;
   askBeforeCommands: boolean;
   autoSwitchThresholdPct: number;
   hyperSpeedMode: boolean;
+  googleOAuthClientId: string;
+  appUrl: string | null;
   pendingActions: SafeActionPrompt[];
   sessions: BuildSession[];
   onSetPrivacyShield: (on: boolean) => void;
   onSetAskBeforeCommands: (on: boolean) => void;
   onSetAutoSwitchThreshold: (pct: number) => void;
   onSetHyperSpeedMode: (on: boolean) => void;
+  onSetGoogleOAuthClientId: (clientId: string) => void;
   onResolveAction: (id: string, decision: 'allowed' | 'skipped') => void;
   onUndoSession: (id: string) => void;
   onRunSelfTest: () => Promise<HealthCheckItem[]>;
@@ -25,12 +33,15 @@ export function SafetySpeedView({
   askBeforeCommands,
   autoSwitchThresholdPct,
   hyperSpeedMode,
+  googleOAuthClientId,
+  appUrl,
   pendingActions,
   sessions,
   onSetPrivacyShield,
   onSetAskBeforeCommands,
   onSetAutoSwitchThreshold,
   onSetHyperSpeedMode,
+  onSetGoogleOAuthClientId,
   onResolveAction,
   onUndoSession,
   onRunSelfTest,
@@ -39,6 +50,15 @@ export function SafetySpeedView({
   const [sample, setSample] = useState('');
   const [testResults, setTestResults] = useState<HealthCheckItem[] | null>(null);
   const [runningChecks, setRunningChecks] = useState(false);
+  const [clientDraft, setClientDraft] = useState(googleOAuthClientId);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const webCallbackUrl = getWebOAuthCallbackUrl(appUrl || undefined);
+  const copyText = (id: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId(null), 1800);
+  };
 
   const preview = runDlpFirewall(sample, privacyShield);
 
@@ -53,14 +73,15 @@ export function SafetySpeedView({
     <div className="mx-auto max-w-4xl space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#F5F5F5]">Safety &amp; Speed</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-[#F5F5F5]">Safety &amp; Setup</h1>
           <p className="mt-1 text-sm text-[#A1A1AA]">
-            Simple controls plus real live diagnostics for your vault, privacy shield, and failover router.
+            One-time Google Sign-In setup, simple privacy switches, and live system checks.
           </p>
         </div>
 
         <button
           type="button"
+          data-testid="run-self-test"
           onClick={handleRunHealth}
           disabled={runningChecks}
           className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] px-4 py-2 text-xs font-semibold text-[#0A0A0A] hover:bg-[#E28567] disabled:opacity-60 transition-colors shrink-0 self-start sm:self-auto cursor-pointer"
@@ -72,7 +93,10 @@ export function SafetySpeedView({
 
       {/* Real System Health & Self-Test Panel */}
       {testResults && (
-        <section className="rounded-2xl border border-[#262626] bg-[#141414] p-5 space-y-3 claude-slide-up">
+        <section
+          data-testid="self-test-results"
+          className="rounded-2xl border border-[#262626] bg-[#141414] p-5 space-y-3 claude-slide-up"
+        >
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-[#F5F5F5]">Live Self-Test Results</h2>
             <span className="text-[11px] text-[#A1A1AA] tabular-nums">
@@ -83,6 +107,8 @@ export function SafetySpeedView({
             {testResults.map((r) => (
               <div
                 key={r.id}
+                data-testid={`self-test-item-${r.id}`}
+                data-ok={String(r.ok)}
                 className="flex items-start justify-between gap-3 rounded-xl border border-[#262626] bg-[#0A0A0A] px-3.5 py-2.5"
               >
                 <div className="flex items-start gap-2.5 min-w-0">
@@ -103,6 +129,67 @@ export function SafetySpeedView({
         </section>
       )}
 
+      {/* One-Time Google Sign-In Setup Helper */}
+      <section className="rounded-2xl border border-[#262626] bg-[#141414] p-5 space-y-4">
+        <div>
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">Setup Google Sign-In (One-Time)</h2>
+          <p className="mt-0.5 text-xs text-[#A1A1AA]">
+            Paste your Google Sign-In Client ID once to unlock the 1-click Google Account Chooser for linking Gmail #1–#10.
+          </p>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            data-testid="google-client-id-input"
+            value={clientDraft}
+            onChange={(e) => setClientDraft(e.target.value)}
+            placeholder="1234567890-abcdef.apps.googleusercontent.com"
+            aria-label="Google OAuth Client ID"
+            className="flex-1 rounded-xl border border-[#262626] bg-[#0A0A0A] px-3 py-2 text-xs text-[#F5F5F5] placeholder:text-[#52525B] focus:border-[#D97757]/60 focus:outline-none"
+          />
+          <button
+            type="button"
+            data-testid="google-client-id-save"
+            onClick={() => onSetGoogleOAuthClientId(clientDraft)}
+            className="shrink-0 rounded-xl bg-[#D97757] px-4 py-2 text-xs font-semibold text-[#0A0A0A] hover:bg-[#E28567] cursor-pointer"
+          >
+            Save Client ID
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          <p className="text-[11px] font-medium text-[#A1A1AA]">Callback URLs to register in Google Cloud Console:</p>
+          {(
+            [
+              ['web', 'Web App Callback', webCallbackUrl],
+              ['ide', 'Antigravity IDE Callback', ANTIGRAVITY_URI_CALLBACK],
+              ['local', 'Local Extension Callback', ANTIGRAVITY_LOCAL_CALLBACK],
+            ] as const
+          ).map(([id, label, value]) => (
+            <div
+              key={id}
+              data-testid={`callback-url-${id}`}
+              className="flex items-center justify-between gap-2 rounded-xl border border-[#262626] bg-[#0A0A0A] px-3 py-2"
+            >
+              <div className="min-w-0">
+                <p className="text-[10px] text-[#71717A]">{label}</p>
+                <p className="truncate font-mono text-[11px] text-[#D4D4D8]">{value}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText(id, value)}
+                aria-label={`Copy ${label}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#262626] bg-[#1C1C1C] px-2 py-1 text-[10px] text-[#A1A1AA] hover:text-[#F5F5F5] cursor-pointer"
+              >
+                {copiedId === id ? <Check className="h-3 w-3 text-[#10B981]" /> : <Copy className="h-3 w-3" />}
+                {copiedId === id ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
       {/* Friendly Core Switches */}
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-4 rounded-2xl border border-[#262626] bg-[#141414] p-4">
@@ -115,6 +202,7 @@ export function SafetySpeedView({
           <button
             type="button"
             role="switch"
+            data-testid="toggle-privacy-shield"
             aria-checked={privacyShield}
             onClick={() => onSetPrivacyShield(!privacyShield)}
             className={`shrink-0 rounded-xl border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
@@ -137,6 +225,7 @@ export function SafetySpeedView({
           <button
             type="button"
             role="switch"
+            data-testid="toggle-ask-commands"
             aria-checked={askBeforeCommands}
             onClick={() => onSetAskBeforeCommands(!askBeforeCommands)}
             className={`shrink-0 rounded-xl border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
@@ -159,6 +248,7 @@ export function SafetySpeedView({
           <button
             type="button"
             role="switch"
+            data-testid="toggle-parallel-mode"
             aria-checked={hyperSpeedMode}
             onClick={() => onSetHyperSpeedMode(!hyperSpeedMode)}
             className={`shrink-0 rounded-xl border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
@@ -186,6 +276,7 @@ export function SafetySpeedView({
           </div>
           <input
             type="range"
+            data-testid="autoswitch-threshold-slider"
             min={50}
             max={99}
             value={autoSwitchThresholdPct}

@@ -1,9 +1,11 @@
 import { create } from 'zustand';
 import {
   deleteVaultSecret,
+  readVaultSecret,
   runVaultCryptoSelfTest,
   storeVaultSecret,
 } from '../engine/cryptoVault';
+import { verifyProviderAccount } from '../auth/providerVerifier';
 import {
   AccountHealthState,
   ConnectedAccount,
@@ -20,7 +22,12 @@ import { FriendlyWorkerRole, SuperPlan } from '../engine/superPlanner';
 import { invokeWithAutoFailover } from '../engine/providerClient';
 import { runDlpFirewall } from '../engine/securityFirewall';
 import { DEFAULT_PRE_SWITCH_PCT } from '../engine/predictiveScheduler';
-import { SWARM_PRESET_LABELS, SwarmExecutionPreset } from '../engine/roleDispatcher';
+import {
+  RoleOverrides,
+  SWARM_PRESET_LABELS,
+  SwarmExecutionPreset,
+  SwarmRoleId,
+} from '../engine/roleDispatcher';
 import { AuditFinding, LockedInterfaceContract } from '../engine/swarmBlackboard';
 import { SpeculativeRaceResult } from '../engine/speculativeRacer';
 import {
@@ -168,6 +175,8 @@ interface PersistedSettings {
   autoScoutWeb: boolean;
   swarmPreset: SwarmExecutionPreset;
   multiAiBestAnswer: boolean;
+  googleOAuthClientId: string;
+  roleOverrides: RoleOverrides;
 }
 
 interface SuperAgentState {
@@ -186,9 +195,14 @@ interface SuperAgentState {
   autoScoutWeb: boolean;
   swarmPreset: SwarmExecutionPreset;
   multiAiBestAnswer: boolean;
+  googleOAuthClientId: string;
+  roleOverrides: RoleOverrides;
   serverGeminiConfigured: boolean | null;
+  serverGoogleClientIdConfigured: boolean;
+  appUrl: string | null;
   serverHealthChecked: boolean;
   onboardingOpen: boolean;
+  onboardingProviderGroup: ProviderGroupId | null;
   isScouting: boolean;
   toast: string | null;
   nowMs: number;
@@ -198,6 +212,7 @@ interface SuperAgentState {
   setLayoutMode: (m: SuperLayoutMode) => void;
   setActiveSessionId: (id: string) => void;
   setOnboardingOpen: (open: boolean) => void;
+  openAddModalWithProvider: (group: ProviderGroupId) => void;
   showToast: (msg: string | null) => void;
 
   setPrivacyShield: (on: boolean) => void;
@@ -207,6 +222,9 @@ interface SuperAgentState {
   setAutoScoutWeb: (on: boolean) => void;
   setSwarmPreset: (preset: SwarmExecutionPreset) => void;
   setMultiAiBestAnswer: (on: boolean) => void;
+  setGoogleOAuthClientId: (clientId: string) => void;
+  setRoleOverride: (role: SwarmRoleId, accountId: string | null) => void;
+  clearRoleOverrides: () => void;
 
   checkServerHealth: () => Promise<void>;
   connectBuiltInServerGemini: () => void;
@@ -220,7 +238,16 @@ interface SuperAgentState {
     apiKey?: string;
     cap5hTokens?: number;
     capDailyTokens?: number;
+    authMode?: ConnectedAccount['authMode'];
+    verifiedAt?: number | null;
+    lastLatencyMs?: number | null;
+    availableModelCount?: number | null;
+    rateLimitHeaders?: RateLimitSnapshot | null;
+    creditsRemainingUsd?: number | null;
+    creditsLimitUsd?: number | null;
+    creditsUsageUsd?: number | null;
   }) => Promise<{ ok: boolean; error?: string }>;
+  refreshAccountCredits: (id: string) => Promise<{ ok: boolean; error?: string }>;
   removeAccount: (id: string) => void;
   toggleAccountPin: (id: string) => void;
   toggleAccountEnabled: (id: string) => void;
@@ -285,10 +312,17 @@ const initialSettings: PersistedSettings = {
   hyperSpeedMode: rawSettings.hyperSpeedMode ?? true,
   autoScoutWeb: rawSettings.autoScoutWeb ?? false,
   swarmPreset:
-    rawSettings.swarmPreset === 'max-speed' || rawSettings.swarmPreset === 'quality-race'
+    rawSettings.swarmPreset === 'max-free' ||
+    rawSettings.swarmPreset === 'max-speed' ||
+    rawSettings.swarmPreset === 'quality-race'
       ? rawSettings.swarmPreset
       : 'balanced',
   multiAiBestAnswer: Boolean(rawSettings.multiAiBestAnswer),
+  googleOAuthClientId: typeof rawSettings.googleOAuthClientId === 'string' ? rawSettings.googleOAuthClientId : '',
+  roleOverrides:
+    rawSettings.roleOverrides && typeof rawSettings.roleOverrides === 'object'
+      ? rawSettings.roleOverrides
+      : {},
 };
 
 function persistSettings(s: PersistedSettings) {
@@ -304,6 +338,8 @@ function pickSettings(s: SuperAgentState, patch: Partial<PersistedSettings> = {}
     autoScoutWeb: patch.autoScoutWeb ?? s.autoScoutWeb,
     swarmPreset: patch.swarmPreset ?? s.swarmPreset,
     multiAiBestAnswer: patch.multiAiBestAnswer ?? s.multiAiBestAnswer,
+    googleOAuthClientId: patch.googleOAuthClientId ?? s.googleOAuthClientId,
+    roleOverrides: patch.roleOverrides ?? s.roleOverrides,
   };
 }
 
@@ -323,9 +359,14 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
   autoScoutWeb: initialSettings.autoScoutWeb,
   swarmPreset: initialSettings.swarmPreset,
   multiAiBestAnswer: initialSettings.multiAiBestAnswer,
+  googleOAuthClientId: initialSettings.googleOAuthClientId,
+  roleOverrides: initialSettings.roleOverrides,
   serverGeminiConfigured: null,
+  serverGoogleClientIdConfigured: false,
+  appUrl: null,
   serverHealthChecked: false,
   onboardingOpen: false,
+  onboardingProviderGroup: null,
   isScouting: false,
   toast: null,
   nowMs: bootNow,
@@ -334,7 +375,8 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
   setActiveView: (v) => set({ activeView: v, layoutMode: 'full' }),
   setLayoutMode: (m) => set({ layoutMode: m }),
   setActiveSessionId: (id) => set({ activeSessionId: id }),
-  setOnboardingOpen: (open) => set({ onboardingOpen: open }),
+  setOnboardingOpen: (open) => set({ onboardingOpen: open, ...(open ? {} : { onboardingProviderGroup: null }) }),
+  openAddModalWithProvider: (group) => set({ onboardingOpen: true, onboardingProviderGroup: group }),
   showToast: (msg) => set({ toast: msg }),
 
   setPrivacyShield: (on) =>
@@ -390,6 +432,28 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
         toast: on ? 'Multi-AI Best Answer turned on' : 'Multi-AI Best Answer turned off',
       };
     }),
+  setGoogleOAuthClientId: (clientId) =>
+    set((s) => {
+      const clean = clientId.trim();
+      persistSettings(pickSettings(s, { googleOAuthClientId: clean }));
+      return {
+        googleOAuthClientId: clean,
+        toast: clean ? 'Google Sign-In Client ID saved' : 'Google Sign-In Client ID cleared',
+      };
+    }),
+  setRoleOverride: (role, accountId) =>
+    set((s) => {
+      const next: RoleOverrides = { ...s.roleOverrides };
+      if (!accountId) delete next[role];
+      else next[role] = accountId;
+      persistSettings(pickSettings(s, { roleOverrides: next }));
+      return { roleOverrides: next };
+    }),
+  clearRoleOverrides: () =>
+    set((s) => {
+      persistSettings(pickSettings(s, { roleOverrides: {} }));
+      return { roleOverrides: {}, toast: 'Team roles reset to automatic preset' };
+    }),
 
   checkServerHealth: async () => {
     try {
@@ -398,11 +462,19 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
         set({ serverGeminiConfigured: false, serverHealthChecked: true });
         return;
       }
-      const data = (await res.json()) as { geminiConfigured?: boolean };
-      set({
+      const data = (await res.json()) as {
+        geminiConfigured?: boolean;
+        googleClientIdConfigured?: boolean;
+        googleClientId?: string | null;
+        appUrl?: string | null;
+      };
+      set((s) => ({
         serverGeminiConfigured: Boolean(data.geminiConfigured),
+        serverGoogleClientIdConfigured: Boolean(data.googleClientIdConfigured),
+        googleOAuthClientId: s.googleOAuthClientId || data.googleClientId || '',
+        appUrl: data.appUrl || null,
         serverHealthChecked: true,
-      });
+      }));
     } catch {
       set({ serverGeminiConfigured: false, serverHealthChecked: true });
     }
@@ -477,7 +549,7 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
       pinned: true,
       status: 'ready',
       lastError: null,
-      lastLatencyMs: null,
+      lastLatencyMs: params.lastLatencyMs ?? null,
       cooldownUntil: null,
       cap5hTokens: Math.max(0, Number(params.cap5hTokens ?? 0)),
       cap8hTokens: 0,
@@ -485,7 +557,14 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
       capWeeklyTokens: 0,
       capDailyRequests: 0,
       usageEvents: [],
-      rateLimitHeaders: null,
+      rateLimitHeaders: params.rateLimitHeaders ?? null,
+      authMode: params.authMode ?? 'api-key',
+      creditsRemainingUsd: params.creditsRemainingUsd ?? null,
+      creditsLimitUsd: params.creditsLimitUsd ?? null,
+      creditsUsageUsd: params.creditsUsageUsd ?? null,
+      creditsUpdatedAt: params.creditsRemainingUsd !== undefined && params.creditsRemainingUsd !== null ? now : null,
+      verifiedAt: params.verifiedAt ?? null,
+      availableModelCount: params.availableModelCount ?? null,
       createdAt: now,
     };
 
@@ -495,6 +574,49 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
       return { accounts: next, toast: `Connected ${cleanName}` };
     });
     return { ok: true };
+  },
+
+  refreshAccountCredits: async (id) => {
+    const acc = get().accounts.find((a) => a.id === id);
+    if (!acc) return { ok: false, error: 'Account not found.' };
+    if (acc.isBuiltInServer) {
+      await get().checkServerHealth();
+      return { ok: true };
+    }
+    const secret = acc.secretRefId ? await readVaultSecret(acc.secretRefId) : undefined;
+    const res = await verifyProviderAccount({
+      group: acc.group,
+      endpoint: acc.endpoint,
+      apiKey: secret ?? undefined,
+      allowCustomHttps: acc.group === 'custom',
+    });
+    const now = Date.now();
+    set((s) => {
+      const next = s.accounts.map((item) => {
+        if (item.id !== id) return item;
+        return {
+          ...item,
+          status: (res.ok ? 'ready' : res.status === 429 ? 'cooling' : 'error') as AccountHealthState,
+          lastError: res.ok ? null : res.error || null,
+          lastLatencyMs: res.latencyMs > 0 ? res.latencyMs : item.lastLatencyMs,
+          rateLimitHeaders: res.rateLimitSnapshot ?? item.rateLimitHeaders,
+          verifiedAt: res.ok ? now : item.verifiedAt,
+          availableModelCount: res.modelCount ?? item.availableModelCount,
+          creditsRemainingUsd: res.creditsRemainingUsd ?? item.creditsRemainingUsd,
+          creditsLimitUsd: res.creditsLimitUsd ?? item.creditsLimitUsd,
+          creditsUsageUsd: res.creditsUsageUsd ?? item.creditsUsageUsd,
+          creditsUpdatedAt: res.creditsRemainingUsd !== null ? now : item.creditsUpdatedAt,
+        };
+      });
+      saveJson('accounts', next);
+      return {
+        accounts: next,
+        toast: res.ok
+          ? `Verified ${acc.name} (${res.latencyMs}ms)`
+          : res.error || `Check failed for ${acc.name}`,
+      };
+    });
+    return res.ok ? { ok: true } : { ok: false, error: res.error };
   },
 
   removeAccount: (id) => {
@@ -664,6 +786,7 @@ export const useSuperAgentStore = create<SuperAgentState>((set, get) => ({
       preset,
       multiAiBestAnswer,
       preSwitchPct: get().autoSwitchThresholdPct,
+      roleOverrides: get().roleOverrides,
       scoutRunner,
       onUsageEvent: recordUsage,
       onProgress: (ev) => {

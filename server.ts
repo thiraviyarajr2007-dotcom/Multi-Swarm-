@@ -106,6 +106,7 @@ function extractUsage(interaction: unknown): { inputTokens: number; outputTokens
 
 async function createApp() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
@@ -116,15 +117,222 @@ async function createApp() {
     next();
   });
 
-  // Real server health check (never exposes key value)
+  // Real server health check (never exposes key values or malformed non-OAuth IDs)
   app.get('/api/health', (_req: Request, res: Response) => {
+    const rawAppUrl = process.env.APP_URL?.trim().replace(/\/+$/, '') || '';
+    const rawGoogleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+    const validGoogleClientId = /^[a-z0-9._-]+\.apps\.googleusercontent\.com$/i.test(rawGoogleClientId)
+      ? rawGoogleClientId
+      : null;
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      googleClientIdConfigured: Boolean(validGoogleClientId),
+      googleClientId: validGoogleClientId,
+      appUrl: rawAppUrl || null,
       nodeVersion: process.version,
       uptimeSec: Math.round(process.uptime()),
       timestamp: Date.now(),
     });
+  });
+
+  // Minimal popup callback handler for Google & OpenRouter PKCE OAuth flows
+  // Handles success (code+state), user-facing error (?error=...), AND bare health probe (HTTP 200)
+  // Posts auth code strictly to exact same origin (never '*') and closes popup cleanly
+  app.get(['/auth/callback', '/auth/callback/'], (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const error =
+      typeof req.query.error_description === 'string'
+        ? req.query.error_description
+        : typeof req.query.error === 'string'
+          ? req.query.error
+          : '';
+
+    const escapeHtml = (s: string) =>
+      s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const isBareProbe = !code && !error;
+    const status = error ? 400 : 200;
+    const accent = error ? '#F59E0B' : '#10B981';
+    const heading = error
+      ? 'Sign-in could not finish'
+      : isBareProbe
+        ? 'Sign-in callback ready'
+        : 'Account connected';
+    const sub = error
+      ? escapeHtml(error.slice(0, 240))
+      : isBareProbe
+        ? 'This callback endpoint is online and ready to receive provider sign-in responses.'
+        : 'Returning you to QuantaPool automatically…';
+
+    const payload = error
+      ? { type: 'OAUTH_AUTH_ERROR', error: error.slice(0, 300) }
+      : code
+        ? { type: 'OAUTH_PKCE_CODE', code, state }
+        : null;
+    const safeJson = payload ? JSON.stringify(payload).replace(/</g, '\\u003c') : 'null';
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(status).send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>QuantaPool Sign-In</title>
+    <style>
+      body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0A0A0A; color:#F5F5F5; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:16px; }
+      .card { border:1px solid #262626; background:#141414; border-radius:16px; padding:28px 32px; text-align:center; max-width:380px; width:100%; }
+      .dot { width:10px; height:10px; border-radius:999px; background:${accent}; margin:0 auto 14px; }
+      h2 { margin:0; font-size:16px; font-weight:600; }
+      p { color:#A1A1AA; font-size:13px; margin:8px 0 18px; line-height:1.5; }
+      a { display:inline-block; background:#D97757; color:#0A0A0A; text-decoration:none; font-size:12px; font-weight:600; padding:8px 16px; border-radius:10px; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="dot" aria-hidden="true"></div>
+      <h2>${heading}</h2>
+      <p>${sub}</p>
+      <a href="/">Return to QuantaPool</a>
+    </div>
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        if (msg && window.opener) {
+          window.opener.postMessage(msg, window.location.origin);
+          window.close();
+        }
+      })();
+    </script>
+  </body>
+</html>`);
+  });
+
+  // Real PKCE Authorization Code Exchange (OpenRouter secret-free PKCE & Google OAuth)
+  app.post('/api/oauth/exchange', async (req: Request, res: Response) => {
+    const provider = req.body?.provider === 'openrouter' ? 'openrouter' : req.body?.provider === 'google' ? 'google' : null;
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const codeVerifier = typeof req.body?.codeVerifier === 'string' ? req.body.codeVerifier.trim() : '';
+    const clientIdFromReq = typeof req.body?.clientId === 'string' ? req.body.clientId.trim() : '';
+    const appBase = process.env.APP_URL?.trim().replace(/\/+$/, '');
+    const clientRedirect = typeof req.body?.redirectUri === 'string' ? req.body.redirectUri.trim() : '';
+    let redirectUri = appBase ? `${appBase}/auth/callback` : '';
+    if (clientRedirect) {
+      try {
+        const parsedCb = new URL(clientRedirect);
+        const isCallbackPath =
+          parsedCb.pathname === '/auth/callback' || parsedCb.pathname === '/auth/callback/';
+        const isPublicHttps = parsedCb.protocol === 'https:' && !isPrivateOrBlockedHost(parsedCb.hostname);
+        const isLocalDev =
+          parsedCb.protocol === 'http:' &&
+          (parsedCb.hostname === 'localhost' || parsedCb.hostname === '127.0.0.1');
+        if (isCallbackPath && (isPublicHttps || isLocalDev)) {
+          redirectUri = `${parsedCb.origin}/auth/callback`;
+        }
+      } catch {
+        // Keep APP_URL-derived fallback when invalid
+      }
+    }
+
+    if (!provider || !code || !codeVerifier) {
+      res.status(400).json({ ok: false, error: 'Missing required OAuth exchange parameters.' });
+      return;
+    }
+
+    try {
+      if (provider === 'openrouter') {
+        const upstream = await fetch('https://openrouter.ai/api/v1/auth/keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            code,
+            code_verifier: codeVerifier,
+            code_challenge_method: 'S256',
+          }),
+        });
+        const data = (await upstream.json()) as { key?: string; error?: string; message?: string };
+        if (!upstream.ok || !data.key) {
+          res.status(upstream.status >= 400 ? upstream.status : 400).json({
+            ok: false,
+            error: data.error || data.message || 'OpenRouter did not return an API key.',
+          });
+          return;
+        }
+        res.json({ ok: true, provider: 'openrouter', apiKey: data.key });
+        return;
+      }
+
+      // Google OAuth 2.0 + PKCE code exchange
+      const resolvedClientId = process.env.GOOGLE_CLIENT_ID?.trim() || clientIdFromReq;
+      if (!resolvedClientId || !redirectUri) {
+        res.status(400).json({
+          ok: false,
+          error: 'Google OAuth Client ID and callback URL are required.',
+        });
+        return;
+      }
+
+      const form = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: codeVerifier,
+        client_id: resolvedClientId,
+        redirect_uri: redirectUri,
+      });
+      const secret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+      if (secret) form.set('client_secret', secret);
+
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form.toString(),
+      });
+      const tokenData = (await tokenRes.json()) as {
+        access_token?: string;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenRes.ok || !tokenData.access_token) {
+        res.status(tokenRes.status >= 400 ? tokenRes.status : 400).json({
+          ok: false,
+          error: tokenData.error_description || tokenData.error || 'Google token exchange failed.',
+        });
+        return;
+      }
+
+      // Fetch real Google account profile email for display in Accounts Dock
+      let email: string | undefined;
+      let displayName: string | undefined;
+      try {
+        const uiRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        });
+        if (uiRes.ok) {
+          const ui = (await uiRes.json()) as { email?: string; name?: string };
+          email = ui.email;
+          displayName = ui.name;
+        }
+      } catch {
+        // Non-fatal; proceed with verified token
+      }
+
+      res.json({
+        ok: true,
+        provider: 'google',
+        accessToken: tokenData.access_token,
+        email,
+        displayName,
+      });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Unable to complete OAuth token exchange.' });
+    }
   });
 
   // Real server-side Gemini Interactions endpoint (supports standard JSON & SSE streaming)
@@ -390,6 +598,105 @@ async function createApp() {
     }
   });
 
+  // Lightweight SSRF-hardened real account verification (/models & OpenRouter /auth/key credits)
+  app.post('/api/provider/verify', async (req: Request, res: Response) => {
+    const group = typeof req.body?.group === 'string' ? req.body.group.trim().toLowerCase() : '';
+    const verifyUrl = typeof req.body?.verifyUrl === 'string' ? req.body.verifyUrl.trim() : '';
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    const allowCustom = req.body?.allowCustomHttps === true;
+
+    if (!apiKey) {
+      res.status(401).json({ ok: false, status: 401, error: 'Provide an access key to verify.' });
+      return;
+    }
+
+    const checked = validateOutboundHttpsUrl(verifyUrl, allowCustom);
+    if (!checked.url) {
+      res.status(400).json({ ok: false, status: 400, error: checked.error });
+      return;
+    }
+
+    let targetUrl = checked.url.toString();
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (group === 'anthropic') {
+      headers['x-api-key'] = apiKey;
+      headers['anthropic-version'] = '2023-06-01';
+    } else if (group === 'google' && checked.url.hostname === 'generativelanguage.googleapis.com') {
+      const u = new URL(targetUrl);
+      u.searchParams.set('key', apiKey);
+      targetUrl = u.toString();
+    } else {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12_000);
+    const t0 = performance.now();
+
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+        redirect: 'error',
+      });
+      const latencyMs = Math.round(performance.now() - t0);
+      const rateLimitHeaders: Record<string, string> = {};
+      upstream.headers.forEach((value, key) => {
+        const lk = key.toLowerCase();
+        if (
+          lk === 'retry-after' ||
+          lk.startsWith('x-ratelimit-') ||
+          lk.startsWith('anthropic-ratelimit-') ||
+          lk.startsWith('openai-')
+        ) {
+          rateLimitHeaders[lk] = value;
+        }
+      });
+
+      const text = await upstream.text();
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+
+      if (!upstream.ok) {
+        const errObj = parsed as { error?: { message?: string } | string } | null;
+        const msg =
+          typeof errObj?.error === 'string'
+            ? errObj.error
+            : errObj?.error?.message || `Provider returned HTTP ${upstream.status}.`;
+        res.status(upstream.status).json({
+          ok: false,
+          status: upstream.status,
+          latencyMs,
+          rateLimitHeaders,
+          error: msg.slice(0, 300),
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        status: upstream.status,
+        latencyMs,
+        rateLimitHeaders,
+        data: parsed,
+      });
+    } catch (err) {
+      const isAbort = (err as { name?: string })?.name === 'AbortError';
+      res.status(isAbort ? 504 : 502).json({
+        ok: false,
+        status: isAbort ? 504 : 502,
+        error: isAbort ? 'Verification timed out.' : 'Unable to reach provider endpoint.',
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
   // Safe HTTPS raw SKILL.md fetcher (SSRF-hardened, 128KB cap)
   app.post('/api/skills/fetch', async (req: Request, res: Response) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
@@ -428,7 +735,12 @@ async function createApp() {
     }
   });
 
-  // Mount Vite middleware in dev, static dist in prod
+  // Clean JSON 404 for unknown API paths instead of SPA HTML (Express 4 compatible)
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ ok: false, error: 'API route not found.' });
+  });
+
+  // Mount Vite middleware in dev, static dist in prod with branded 404 recovery page
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -438,16 +750,56 @@ async function createApp() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    if (fs.existsSync(distDir)) {
+    const indexHtml = path.join(distDir, 'index.html');
+    const renderBrandedError = (res: Response, status: number, title: string, detail: string) => {
+      res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>QuantaPool — ${title}</title>
+    <style>
+      body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0A0A0A; color:#F5F5F5; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:16px; }
+      .card { border:1px solid #262626; background:#141414; border-radius:16px; padding:28px 32px; max-width:420px; width:100%; text-align:center; }
+      h1 { margin:0 0 8px; font-size:18px; }
+      p { margin:0 0 18px; font-size:13px; color:#A1A1AA; line-height:1.5; }
+      a { display:inline-block; background:#D97757; color:#0A0A0A; text-decoration:none; font-size:12px; font-weight:600; padding:8px 16px; border-radius:10px; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>${title}</h1>
+      <p>${detail}</p>
+      <a href="/">Return to QuantaPool</a>
+    </div>
+  </body>
+</html>`);
+    };
+
+    if (fs.existsSync(distDir) && fs.existsSync(indexHtml)) {
       app.use(express.static(distDir));
-      app.get('/{*splat}', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+      app.get('*', (req: Request, res: Response) => {
+        // Do not mask missing static assets (.js, .css, images, source maps) as SPA HTML
+        if (/\.[a-z0-9]{1,8}$/i.test(req.path)) {
+          renderBrandedError(res, 404, 'Asset not found', 'The requested file is missing from this build.');
+          return;
+        }
+        res.sendFile(indexHtml);
+      });
+    } else {
+      app.use((_req: Request, res: Response) => {
+        renderBrandedError(
+          res,
+          503,
+          'Build not available',
+          'Run npm run build before starting the production server.'
+        );
       });
     }
   }
 
   app.listen(PORT, HOST, () => {
-    console.log(`QuantaPool server running on http://localhost:${PORT}`);
+    console.log(`QuantaPool server listening on port ${PORT} (${isProd ? 'production' : 'development'})`);
   });
 }
 

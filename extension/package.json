@@ -58,10 +58,15 @@
       "properties": {
         "quantapool.safetySwitchThresholdPct": {
           "type": "number",
-          "default": 90,
+          "default": 85,
           "minimum": 50,
           "maximum": 99,
           "description": "Auto-switch accounts once rolling 5-hour quota reaches this percentage."
+        },
+        "quantapool.googleOAuthClientId": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Google OAuth 2.0 Client ID for linking multiple Gmail accounts directly from your editor."
         },
         "quantapool.parallelExecution": {
           "type": "boolean",

@@ -15,7 +15,7 @@ import {
   buildCompressedSymbolMap,
 } from './swarmBlackboard';
 import { DEFAULT_PRE_SWITCH_PCT, rankAccountsForLane } from './predictiveScheduler';
-import { SwarmExecutionPreset, dispatchSwarmRoles } from './roleDispatcher';
+import { RoleOverrides, SwarmExecutionPreset, dispatchSwarmRoles } from './roleDispatcher';
 import { SpeculativeRaceResult, runSpeculativeRace } from './speculativeRacer';
 
 export type WaveNumber = 0 | 1 | 2 | 3;
@@ -217,6 +217,7 @@ export async function executeFourWaveSwarm(params: {
   preset: SwarmExecutionPreset;
   multiAiBestAnswer: boolean;
   preSwitchPct?: number;
+  roleOverrides?: RoleOverrides;
   symbolMap?: ProjectSymbolMap | null;
   scoutRunner?: () => Promise<string | null>;
   invoker?: typeof invokeRealAccount;
@@ -341,6 +342,7 @@ export async function executeFourWaveSwarm(params: {
     accounts: params.accounts,
     preset: params.preset,
     desiredBuilderLanes: maxBuilderLanes,
+    roleOverrides: params.roleOverrides,
     preSwitchPct,
   });
 
@@ -618,6 +620,7 @@ export async function executeFourWaveSwarm(params: {
     accounts: params.accounts,
     preset: params.preset,
     desiredBuilderLanes: 1,
+    roleOverrides: params.roleOverrides,
     preSwitchPct,
   });
 

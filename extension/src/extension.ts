@@ -1,6 +1,124 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
+import * as http from 'http';
 import { SecretVault } from './secretVault';
+
+const LOCAL_OAUTH_HOST = '127.0.0.1';
+const LOCAL_OAUTH_PORT = 54321;
+const LOCAL_OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
+
+let activeLocalOAuthServer: http.Server | undefined;
+let activeLocalOAuthTimer: NodeJS.Timeout | undefined;
+let activeOAuthState: string | undefined;
+
+function stopLocalOAuthCallbackServer(): void {
+  if (activeLocalOAuthTimer) {
+    clearTimeout(activeLocalOAuthTimer);
+    activeLocalOAuthTimer = undefined;
+  }
+  if (activeLocalOAuthServer) {
+    try {
+      activeLocalOAuthServer.close();
+    } catch {
+      // ignore close errors
+    }
+    activeLocalOAuthServer = undefined;
+  }
+  activeOAuthState = undefined;
+}
+
+function timingSafeStateMatches(expected: string, received: string | null): boolean {
+  if (!expected || !received) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(received, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function buildLocalOAuthHtml(ok: boolean, message: string): string {
+  const safeMsg = message
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+  const accent = ok ? '#22C55E' : '#EF4444';
+  const title = ok ? 'Account Linked' : 'Sign-In Not Completed';
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>QuantaPool Sign-In</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0A0A0A;color:#F5F5F5;font-family:system-ui,-apple-system,sans-serif;">
+  <div style="max-width:420px;padding:28px;border:1px solid #262626;border-radius:16px;background:#141414;text-align:center;">
+    <div style="width:12px;height:12px;border-radius:999px;background:${accent};margin:0 auto 14px;"></div>
+    <h1 style="font-size:18px;margin:0 0 8px;">${title}</h1>
+    <p style="font-size:14px;color:#A1A1AA;margin:0 0 18px;line-height:1.5;">${safeMsg}</p>
+    <p style="font-size:12px;color:#71717A;margin:0;">You can close this tab and return to your editor.</p>
+  </div>
+</body>
+</html>`;
+}
+
+function startLocalOAuthCallbackServer(
+  expectedState: string,
+  onCallback: (result: { ok: boolean; code?: string; state?: string; error?: string }) => Promise<void> | void
+): Promise<string> {
+  stopLocalOAuthCallbackServer();
+  activeOAuthState = expectedState;
+
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(async (req, res) => {
+      try {
+        const reqUrl = new URL(req.url || '/', `http://${LOCAL_OAUTH_HOST}:${LOCAL_OAUTH_PORT}`);
+        if (reqUrl.pathname !== '/auth/callback' && reqUrl.pathname !== '/auth/callback/') {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Not found');
+          return;
+        }
+
+        const receivedState = reqUrl.searchParams.get('state');
+        const code = reqUrl.searchParams.get('code');
+        const errorParam = reqUrl.searchParams.get('error');
+
+        if (!timingSafeStateMatches(activeOAuthState || '', receivedState)) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(buildLocalOAuthHtml(false, 'Security check did not match. Please restart sign-in from QuantaPool.'));
+          await onCallback({ ok: false, error: 'State mismatch' });
+          return;
+        }
+
+        if (errorParam || !code) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(buildLocalOAuthHtml(false, errorParam || 'No authorization code was returned.'));
+          await onCallback({ ok: false, error: errorParam || 'Missing code' });
+          stopLocalOAuthCallbackServer();
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildLocalOAuthHtml(true, 'Your account response was received safely on this computer.'));
+        await onCallback({ ok: true, code, state: receivedState ?? undefined });
+        stopLocalOAuthCallbackServer();
+      } catch {
+        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildLocalOAuthHtml(false, 'Unable to process the sign-in response.'));
+        stopLocalOAuthCallbackServer();
+      }
+    });
+
+    server.once('error', (err) => {
+      stopLocalOAuthCallbackServer();
+      reject(err);
+    });
+
+    // Strictly loopback-only (never 0.0.0.0)
+    server.listen(LOCAL_OAUTH_PORT, LOCAL_OAUTH_HOST, () => {
+      activeLocalOAuthServer = server;
+      activeLocalOAuthTimer = setTimeout(() => {
+        stopLocalOAuthCallbackServer();
+      }, LOCAL_OAUTH_TIMEOUT_MS);
+      resolve(`http://${LOCAL_OAUTH_HOST}:${LOCAL_OAUTH_PORT}/auth/callback`);
+    });
+  });
+}
 
 interface WebviewIncomingMessage {
   type:
@@ -9,6 +127,7 @@ interface WebviewIncomingMessage {
     | 'OPEN_COMMAND_CENTER'
     | 'STORE_SECRET'
     | 'START_GOOGLE_OAUTH'
+    | 'START_LOCAL_OAUTH_CALLBACK'
     | 'HITL_REQUEST'
     | 'SWARM_MODE_CHANGE'
     | 'CONTRACT_SNAPSHOT';
@@ -99,13 +218,52 @@ async function handleWebviewMessage(
       });
       return;
     }
+    case 'START_LOCAL_OAUTH_CALLBACK':
     case 'START_GOOGLE_OAUTH': {
       const state = crypto.randomBytes(16).toString('hex');
-      const callbackUri = vscode.Uri.parse(`${vscode.env.uriScheme}://quantapool.quantapool-orchestrator/oauth?state=${state}`);
-      const externalCallback = await vscode.env.asExternalUri(callbackUri);
-      await vscode.window.showInformationMessage(
-        `QuantaPool OAuth handler ready. Configure OAuth redirect URI: ${externalCallback.toString()}`
-      );
+      const authUrlRaw = typeof msg.payload?.authUrl === 'string' ? msg.payload.authUrl : '';
+      const uriCallback = `${vscode.env.uriScheme}://quantapool.quantapool-orchestrator/auth-callback`;
+      activeOAuthState = state;
+      try {
+        const localCallbackUrl = await startLocalOAuthCallbackServer(state, async (res) => {
+          if (res.ok && res.code) {
+            await vault.storeToken(`quantapool.oauth.pending_${Date.now()}`, res.code);
+            webview.postMessage({
+              type: 'OAUTH_CALLBACK_RESULT',
+              source: 'extension',
+              payload: { ok: true, code: res.code, state: res.state, storedInVault: true },
+            });
+            void vscode.window.showInformationMessage('Account sign-in received and saved securely in VS Code SecretStorage.');
+          } else {
+            webview.postMessage({
+              type: 'OAUTH_CALLBACK_RESULT',
+              source: 'extension',
+              payload: { ok: false, error: res.error || 'Sign-in did not complete.' },
+            });
+          }
+        });
+
+        webview.postMessage({
+          type: 'LOCAL_OAUTH_READY',
+          source: 'extension',
+          payload: { localCallbackUrl, uriCallback, state },
+        });
+
+        if (authUrlRaw.startsWith('https://')) {
+          await vscode.env.openExternal(vscode.Uri.parse(authUrlRaw));
+        } else {
+          await vscode.window.showInformationMessage(
+            `QuantaPool local sign-in ready. Callback URLs: ${localCallbackUrl} or ${uriCallback}`
+          );
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Port 54321 unavailable';
+        webview.postMessage({
+          type: 'LOCAL_OAUTH_READY',
+          source: 'extension',
+          payload: { localCallbackUrl: null, uriCallback, state, error: reason },
+        });
+      }
       return;
     }
     case 'PROMPT_SUBMIT': {
@@ -123,7 +281,7 @@ async function handleWebviewMessage(
       const preset = msg.payload?.preset;
       const multiAiBestAnswer = Boolean(msg.payload?.multiAiBestAnswer);
       const validPreset =
-        preset === 'max-speed' || preset === 'balanced' || preset === 'quality-race'
+        preset === 'max-free' || preset === 'max-speed' || preset === 'balanced' || preset === 'quality-race'
           ? preset
           : 'balanced';
       await globalState.update('quantapool.swarmMode.v1', {
@@ -240,19 +398,29 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.window.registerUriHandler({
       async handleUri(uri: vscode.Uri) {
-        if (uri.path === '/oauth') {
+        if (uri.path === '/auth-callback' || uri.path === '/oauth') {
           const params = new URLSearchParams(uri.query);
           const code = params.get('code');
+          const state = params.get('state');
+          if (activeOAuthState && !timingSafeStateMatches(activeOAuthState, state)) {
+            vscode.window.showWarningMessage('QuantaPool ignored a sign-in callback whose security check did not match.');
+            return;
+          }
           if (code) {
             await vault.storeToken(`quantapool.oauth.pending_${Date.now()}`, code);
-            vscode.window.showInformationMessage('Google OAuth token stored securely in VS Code SecretStorage.');
+            stopLocalOAuthCallbackServer();
+            const payload = { ok: true, code, state: state ?? undefined, storedInVault: true };
+            sidebarProvider.postMessage({ type: 'OAUTH_CALLBACK_RESULT', source: 'extension', payload });
+            commandPanel?.webview.postMessage({ type: 'OAUTH_CALLBACK_RESULT', source: 'extension', payload });
+            vscode.window.showInformationMessage('Account sign-in stored securely in VS Code SecretStorage.');
           }
         }
       },
-    })
+    }),
+    { dispose: () => stopLocalOAuthCallbackServer() }
   );
 }
 
 export function deactivate(): void {
-  // Cleanup managed by context.subscriptions
+  stopLocalOAuthCallbackServer();
 }

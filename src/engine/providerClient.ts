@@ -103,6 +103,22 @@ export const REAL_PROVIDER_CATALOG: ProviderCatalogMeta[] = [
     placeholder: 'https://api.mistral.ai/v1/chat/completions',
   },
   {
+    group: 'fireworks',
+    label: 'Fireworks AI',
+    defaultEndpoint: 'https://api.fireworks.ai/inference/v1/chat/completions',
+    defaultModel: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
+    needsApiKey: true,
+    placeholder: 'https://api.fireworks.ai/inference/v1/chat/completions',
+  },
+  {
+    group: 'together',
+    label: 'Together AI',
+    defaultEndpoint: 'https://api.together.xyz/v1/chat/completions',
+    defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+    needsApiKey: true,
+    placeholder: 'https://api.together.xyz/v1/chat/completions',
+  },
+  {
     group: 'ollama',
     label: 'Ollama (Local Device)',
     defaultEndpoint: 'http://localhost:11434/api/chat',
